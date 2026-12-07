@@ -4,8 +4,9 @@ package occur
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -138,7 +139,7 @@ func Merge(content []byte, sets [][]Edit) ([]Edit, *Overlap) {
 			all = append(all, owned{e, p})
 		}
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].Start < all[j].Start })
+	slices.SortStableFunc(all, func(a, b owned) int { return cmp.Compare(a.Start, b.Start) })
 	merged := make([]Edit, 0, len(all))
 	for k, e := range all {
 		if k > 0 && e.Start < all[k-1].OldEnd {
@@ -699,6 +700,7 @@ func describeLeadingWhitespace(content, old []byte, line int, noun string) strin
 		line+i, describeIndent(indent(fileLines[i])), noun, i+1, describeIndent(indent(oldLines[i])))
 }
 
+// indent returns the run of spaces and tabs that line starts with.
 func indent(line []byte) []byte {
 	return line[:len(line)-len(bytes.TrimLeft(line, " \t"))]
 }
@@ -767,7 +769,7 @@ func differingRuns(a, b []byte) (runA, runB []byte) {
 	i, j := 0, 0
 	for {
 		if isBlank(a[i]) {
-			ra, rb := blankRun(a[i:]), blankRun(b[j:])
+			ra, rb := indent(a[i:]), indent(b[j:])
 			if !bytes.Equal(ra, rb) {
 				return ra, rb
 			}
@@ -777,15 +779,6 @@ func differingRuns(a, b []byte) (runA, runB []byte) {
 		i++
 		j++
 	}
-}
-
-// blankRun returns the run of spaces and tabs that b starts with.
-func blankRun(b []byte) []byte {
-	n := 0
-	for n < len(b) && isBlank(b[n]) {
-		n++
-	}
-	return b[:n]
 }
 
 func isBlank(c byte) bool {
