@@ -69,7 +69,7 @@ func Split(input, sep []byte) (Blocks, error) {
 		case 0:
 			return Blocks{}, fmt.Errorf("no %q line found; if a content line equals the heredoc terminator, use another terminator", sep)
 		case 1:
-			return Blocks{}, fmt.Errorf("input ended before the second %q line; if a content line equals the heredoc terminator, use another terminator", sep)
+			return Blocks{}, fmt.Errorf("input ended before the second %q line; write a %q line after the new block, or if a content line equals the heredoc terminator, use another terminator", sep, sep)
 		case 2:
 			return Blocks{}, fmt.Errorf("content after the closing %q line; remove the %s after it", sep, plural(last-at, "line"))
 		}

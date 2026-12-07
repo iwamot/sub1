@@ -38,7 +38,7 @@ func TestSplitRejects(t *testing.T) {
 			name:    "old form without the closing separator",
 			input:   "a\n====\nb\n",
 			sep:     sep,
-			wantErr: "input ended before the second \"====\" line; if a content line equals the heredoc terminator",
+			wantErr: "input ended before the second \"====\" line; write a \"====\" line after the new block, or if a content line equals the heredoc terminator",
 		},
 		{
 			name:    "old form deletion looks like a closing separator alone",
