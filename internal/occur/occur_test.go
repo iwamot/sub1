@@ -2,7 +2,9 @@ package occur
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -50,28 +52,48 @@ func TestMask_hintLooksPastTheMaskedOccurrence(t *testing.T) {
 	}
 }
 
-func TestMismatch(t *testing.T) {
-	tests := []struct {
-		name     string
-		lines    []int
-		expected int
-		hinted   bool
-		want     string
+// Mismatch says how many times the block was found and where, how many were
+// expected, and the way out: widen the block or replace them all when there
+// are too many, take the ones there are or read the file again when there
+// are too few, and read it again when there are none. A hint to follow
+// takes the place of reading the file again.
+func TestMismatchSaysWhatWasFoundAndWhatToDo(t *testing.T) {
+	found := []struct {
+		lines []int
+		where string
 	}{
-		{"none", nil, 1, false, "f.txt: old block found 0 times, expected 1; no similar text found, read the file again"},
-		{"none with a hint to follow", nil, 1, true, "f.txt: old block found 0 times, expected 1"},
-		{"one but wanted more", []int{7}, 2, false, "f.txt: old block found once (line 7), expected 2; pass -n 1, or read the file again"},
-		{"many", []int{1, 3, 4}, 1, false, "f.txt: old block found 3 times (lines 1, 3, 4), expected 1; widen the old block to match only 1, or pass -n 3 to replace all 3"},
-		{"more than a count above one", []int{1, 3, 4}, 2, false, "f.txt: old block found 3 times (lines 1, 3, 4), expected 2; widen the old block to match only 2, or pass -n 3 to replace all 3"},
-		{"one but wanted more, with a hint to follow", []int{7}, 2, true, "f.txt: old block found once (line 7), expected 2; pass -n 1"},
-		{"hinted keeps the whole tail when more were found than expected", []int{1, 3}, 1, true, "f.txt: old block found 2 times (lines 1, 3), expected 1; widen the old block to match only 1, or pass -n 2 to replace all 2"},
+		{nil, "0 times"},
+		{[]int{7}, "once (line 7)"},
+		{[]int{1, 3}, "2 times (lines 1, 3)"},
+		{[]int{1, 3, 4}, "3 times (lines 1, 3, 4)"},
+		{[]int{2, 5, 9, 10}, "4 times (lines 2, 5, 9, 10)"},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := Mismatch("f.txt", tt.lines, tt.expected, tt.hinted); got != tt.want {
-				t.Errorf("Mismatch = %q, want %q", got, tt.want)
+	for _, f := range found {
+		n := len(f.lines)
+		for expected := 1; expected <= 5; expected++ {
+			if expected == n {
+				continue
 			}
-		})
+			for _, hinted := range []bool{false, true} {
+				var tail string
+				switch {
+				case n > expected:
+					tail = fmt.Sprintf("; widen the old block to match only %d, or pass -n %d to replace all %d", expected, n, n)
+				case n == 0 && hinted:
+					tail = ""
+				case n == 0:
+					tail = "; no similar text found, read the file again"
+				case hinted:
+					tail = fmt.Sprintf("; pass -n %d", n)
+				default:
+					tail = fmt.Sprintf("; pass -n %d, or read the file again", n)
+				}
+				want := fmt.Sprintf("f.txt: old block found %s, expected %d%s", f.where, expected, tail)
+				if got := Mismatch("f.txt", f.lines, expected, hinted); got != want {
+					t.Errorf("Mismatch(%v, %d, %v) = %q, want %q", f.lines, expected, hinted, got, want)
+				}
+			}
+		}
 	}
 }
 
@@ -240,60 +262,107 @@ func TestSummary(t *testing.T) {
 	}
 }
 
-func TestNotes(t *testing.T) {
-	tests := []struct {
-		name    string
-		content string
-		old     string
-		new     string
-		want    []string
-	}{
-		// Nothing to note.
-		{"whole line", "a\n  foo\nb\n", "  foo", "  bar", nil},
-		{"whole lines with a multi-line new", "a\n  foo\nb\n", "  foo", "  bar\n  baz", nil},
-		{"call site rename after a space", "x = _tool_chunks(c)\n", "_tool_chunks(", "tool_chunks(", nil},
-		{"call site rename after a dot", "self._tool_chunks(c)\n", "_tool_chunks(", "tool_chunks(", nil},
-		{"old ends with punctuation before an identifier", "foo(x)\n", "foo(", "bar(", nil},
-		{"old starts with punctuation after an identifier", "foo(x)\n", "(x)", "(y)", nil},
-		{"indented one-line old with a one-line new", "    return 1\n", "  return 1", "  return 2", nil},
-		{"match at the start of the file", "x = 1\n", "x", "y", nil},
-		{"match at the end of the file", "-a", "a", "b", nil},
-		{"new contains old but the file does not contain new", "import os\n", "import os", "import os\nimport sys", nil},
-		{"file contains new but new does not contain old", "foo\nbar\n", "foo", "bar", nil},
+// The places an old block may sit: what comes before it on its line, and
+// what follows it. A digit, a letter of either case, and an underscore
+// touch an identifier; a space, punctuation, and a line break do not.
+var (
+	notePrefixes = []string{"", "a", "1", "_", " ", ".", "\t", "x = ", "zzz\n"}
+	noteSuffixes = []string{"", "d", "D", "9", "_", " ", "(", "\n", "\r\n", "\nzzz", "_bar"}
+	// Olds that start or end with an identifier, punctuation, or a space,
+	// on one line or two.
+	noteOlds = []string{"foo", "foo(", "(x)", "  foo", "foo\nbar", "_a1"}
+)
 
-		// Inside an identifier.
-		{"starts inside an identifier", "max = 1\n", "x = 1", "x = 2", []string{"1 match starts inside an identifier"}},
-		{"starts inside an identifier after a digit", "x1y\n", "y", "z", []string{"1 match starts inside an identifier"}},
-		{"starts inside an identifier after an underscore", "a_b\n", "b", "c", []string{"1 match starts inside an identifier"}},
-		{"ends inside an identifier", "returned\n", "return", "yield", []string{"1 match ends inside an identifier"}},
-		{"ends inside an identifier before an uppercase letter", "getValue\n", "get", "set", []string{"1 match ends inside an identifier"}},
-		{"both ends inside an identifier", "xyz\n", "y", "q", []string{"1 match starts inside an identifier", "1 match ends inside an identifier"}},
-		{"several occurrences are counted", "ab\nab\ncb\n", "b", "d", []string{"3 matches start inside an identifier"}},
-		{"only the occurrences inside are counted", "ab\nb\n", "b", "d", []string{"1 match starts inside an identifier"}},
+// noteNews is what an old block may be replaced with: one line, several
+// (with either line break), nothing, and old itself with a line after or
+// before it or a longer name, which a file that has had the edit made
+// already contains.
+func noteNews(old string) []string {
+	return []string{"bar", "bar\nbaz", "bar\r\nbaz", "", "\n", old + "\nzzz", "zzz\n" + old, old + "_bar"}
+}
 
-		// Mid-line with a multi-line new.
-		{"indented one-line old with a multi-line new", "    return 1\n", "  return 1", "  if x:\n      return 2", []string{"1 match starts mid-line with a multi-line new block"}},
-		{"unindented one-line old with a multi-line new", "    return 1\n", "return 1", "if x:\n    return 2", []string{"1 match starts mid-line with a multi-line new block"}},
-		{"multi-line old whose first line is short", "    if x:\n        return 1\n", "if x:\n        return 1", "if y:\n        return 2", []string{"1 match starts mid-line with a multi-line new block"}},
-		{"expression replaced by several lines", "x = foo(a)\n", "foo(a)", "foo(\n    a,\n)", []string{"1 match starts mid-line with a multi-line new block"}},
-		{"mid-line in a CRLF file", "    return 1\r\n", "return 1", "if x:\r\n    return 2", []string{"1 match starts mid-line with a multi-line new block"}},
-		{"identifier and mid-line together", "max = 1\n", "x = 1", "x = 2\ny = 3", []string{"1 match starts inside an identifier", "1 match starts mid-line with a multi-line new block"}},
+func identByte(c byte) bool {
+	return strings.IndexByte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c) >= 0
+}
 
-		// The file already contained new.
-		{"second run of an insertion after a line", "import os\nimport sys\n", "import os", "import os\nimport sys", []string{"the file already contained the new block"}},
-		{"second run of an insertion before a line", "x = 1\nfoo(x)\n", "foo(x)", "x = 1\nfoo(x)", []string{"the file already contained the new block"}},
-		{"second run of a rename inside a line", "foo_bar\n", "foo", "foo_bar", []string{"1 match ends inside an identifier", "the file already contained the new block"}},
+func counted(n int, singular, plural, rest string) string {
+	if n == 1 {
+		return "1 match " + singular + rest
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if Lines([]byte(tt.content), []byte(tt.old)) == nil {
-				t.Fatal("test case must match")
+	return strconv.Itoa(n) + " matches " + plural + rest
+}
+
+// Notes counts, for each kind, the occurrences whose surroundings are of
+// that kind, read from how the content was put together.
+func TestNotesCountWhatSurroundsEachOccurrence(t *testing.T) {
+	type place struct{ before, after string }
+	var places []place
+	for _, before := range notePrefixes {
+		for _, after := range noteSuffixes {
+			places = append(places, place{before, after})
+		}
+	}
+	for _, old := range noteOlds {
+		for _, new := range noteNews(old) {
+			for _, first := range places {
+				for _, second := range append([]place{{"", ""}}, places...) {
+					occurrences := []place{first}
+					if second != (place{"", ""}) {
+						occurrences = append(occurrences, second)
+					}
+					var parts []string
+					for _, p := range occurrences {
+						parts = append(parts, p.before+old+p.after)
+					}
+					// Occurrences are a line apart.
+					content := strings.Join(parts, "\n")
+					if len(offsets([]byte(content), []byte(old))) != len(occurrences) {
+						t.Fatalf("%q holds %q other than %d times", content, old, len(occurrences))
+					}
+					startsInside, endsInside, midLine := 0, 0, 0
+					for i, p := range occurrences {
+						before, hasBefore := byte(0), p.before != "" || i > 0
+						if p.before != "" {
+							before = p.before[len(p.before)-1]
+						} else if i > 0 {
+							before = '\n'
+						}
+						after, hasAfter := byte(0), p.after != "" || i < len(occurrences)-1
+						if p.after != "" {
+							after = p.after[0]
+						} else if i < len(occurrences)-1 {
+							after = '\n'
+						}
+						if hasBefore && identByte(before) && identByte(old[0]) {
+							startsInside++
+						}
+						if hasAfter && identByte(after) && identByte(old[len(old)-1]) {
+							endsInside++
+						}
+						if hasBefore && before != '\n' && strings.Contains(new, "\n") {
+							midLine++
+						}
+					}
+					var want []string
+					if startsInside > 0 {
+						want = append(want, counted(startsInside, "starts", "start", " inside an identifier"))
+					}
+					if endsInside > 0 {
+						want = append(want, counted(endsInside, "ends", "end", " inside an identifier"))
+					}
+					if midLine > 0 {
+						want = append(want, counted(midLine, "starts", "start", " mid-line with a multi-line new block"))
+					}
+					if strings.Contains(new, old) && strings.Contains(content, new) {
+						want = append(want, "the file already contained the new block")
+					}
+					got := Notes([]byte(content), []byte(old), []byte(new))
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("Notes(%q, %q, %q) = %q, want %q", content, old, new, got, want)
+					}
+				}
 			}
-			got := Notes([]byte(tt.content), []byte(tt.old), []byte(tt.new))
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Notes = %q, want %q", got, tt.want)
-			}
-		})
+		}
 	}
 }
 

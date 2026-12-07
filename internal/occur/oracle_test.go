@@ -104,22 +104,45 @@ func TestReplaceAgreesWithReplaceAll(t *testing.T) {
 	}
 }
 
-// Mask blanks every byte of every match except line breaks, leaves every
-// other byte as it was, and so keeps the length and the lines.
+// blanked reports whether got is content with the bytes in the spans taken
+// out: outside them it is content as it was, and inside them nothing is
+// left but NUL and the line breaks content had there.
+func blanked(content, got []byte, spans [][2]int) bool {
+	if len(got) != len(content) {
+		return false
+	}
+	in := make([]bool, len(content))
+	for _, s := range spans {
+		for i := s[0]; i < s[1]; i++ {
+			in[i] = true
+		}
+	}
+	for i := range content {
+		isBreak := content[i] == '\n' || content[i] == '\r'
+		switch {
+		case !in[i] || isBreak:
+			if got[i] != content[i] {
+				return false
+			}
+		case got[i] != 0:
+			return false
+		}
+	}
+	return true
+}
+
+// Mask blanks every match and nothing else, line breaks left where they
+// were, so the length and the lines stay the same.
 func TestMaskBlanksTheMatchesAndKeepsTheLines(t *testing.T) {
 	for _, content := range oracleContents() {
 		for _, old := range oracleOlds() {
 			saved := bytes.Clone(content)
-			want := bytes.Clone(content)
+			var spans [][2]int
 			for _, pos := range leftmost(content, old) {
-				for i := pos; i < pos+len(old); i++ {
-					if want[i] != '\n' && want[i] != '\r' {
-						want[i] = 0
-					}
-				}
+				spans = append(spans, [2]int{pos, pos + len(old)})
 			}
-			if got := Mask(content, old); !bytes.Equal(got, want) {
-				t.Fatalf("Mask(%q, %q) = %q, want %q", content, old, got, want)
+			if got := Mask(content, old); !blanked(content, got, spans) {
+				t.Fatalf("Mask(%q, %q) = %q", content, old, got)
 			}
 			if !bytes.Equal(content, saved) {
 				t.Fatalf("Mask changed %q", saved)
@@ -128,8 +151,8 @@ func TestMaskBlanksTheMatchesAndKeepsTheLines(t *testing.T) {
 	}
 }
 
-// MaskBefore blanks the first n bytes as Mask blanks a match, line breaks
-// left alone, and leaves the rest as it was.
+// MaskBefore blanks the first n bytes as Mask blanks a match, and leaves
+// the rest as it was.
 func TestMaskBeforeBlanksOnlyThePrefix(t *testing.T) {
 	for _, content := range oracleContents() {
 		for n := 0; n <= len(content); n++ {
@@ -138,14 +161,8 @@ func TestMaskBeforeBlanksOnlyThePrefix(t *testing.T) {
 			if !bytes.Equal(content, saved) {
 				t.Fatalf("MaskBefore changed %q", saved)
 			}
-			want := bytes.Clone(content)
-			for i := range n {
-				if want[i] != '\n' && want[i] != '\r' {
-					want[i] = 0
-				}
-			}
-			if !bytes.Equal(got, want) {
-				t.Fatalf("MaskBefore(%q, %d) = %q, want %q", content, n, got, want)
+			if !blanked(content, got, [][2]int{{0, n}}) {
+				t.Fatalf("MaskBefore(%q, %d) = %q", content, n, got)
 			}
 		}
 	}
