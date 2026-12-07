@@ -71,27 +71,44 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
-func TestResolveVersion(t *testing.T) {
-	tests := []struct {
-		name     string
-		injected string
-		info     *debug.BuildInfo
-		want     string
+func TestResolveVersionPrefersTheInjectedVersionThenTheRecordedOne(t *testing.T) {
+	// Build info a binary may carry, with the version it names when nothing
+	// was injected. Without a recorded version the default stays, and only a
+	// leading v is dropped from one: a v inside belongs to the version.
+	sources := []struct {
+		info *debug.BuildInfo
+		want string
 	}{
-		{"injected non-dev wins over build info", "1.2.3", &debug.BuildInfo{Main: debug.Module{Version: "9.9.9"}}, "1.2.3"},
-		{"injected non-dev wins with no build info", "1.2.3", nil, "1.2.3"},
-		{"dev falls back to build info Main.Version, without the v", devVersion, &debug.BuildInfo{Main: debug.Module{Version: "v0.0.3"}}, "0.0.3"},
-		{"only the leading v is dropped", devVersion, &debug.BuildInfo{Main: debug.Module{Version: "v1.0.0-dev"}}, "1.0.0-dev"},
-		{"dev with (devel) build info falls through to dev", devVersion, &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, devVersion},
-		{"dev with empty build info version falls through to dev", devVersion, &debug.BuildInfo{}, devVersion},
-		{"dev with nil build info falls through to dev", devVersion, nil, devVersion},
+		{nil, devVersion},
+		{&debug.BuildInfo{}, devVersion},
+		{&debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, devVersion},
+		{&debug.BuildInfo{Main: debug.Module{Version: "0.0.3"}}, "0.0.3"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "v0.0.3"}}, "0.0.3"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "v9"}}, "9"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "9.9.9"}}, "9.9.9"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "v1.0.0-dev"}}, "1.0.0-dev"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "v1.2.3-preview.v4+build.v5"}}, "1.2.3-preview.v4+build.v5"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "vv1.0.0"}}, "v1.0.0"},
+		{&debug.BuildInfo{Main: debug.Module{Version: "v" + devVersion}}, devVersion},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := resolveVersion(tt.injected, tt.info); got != tt.want {
-				t.Errorf("resolveVersion = %q, want %q", got, tt.want)
+	// A version injected at build time is used as it is, whatever was recorded.
+	injected := []string{"1.2.3", "v1.2.3", "9.9.9", "1.0.0-dev", "0.0.0"}
+	for _, source := range sources {
+		var given debug.BuildInfo
+		if source.info != nil {
+			given = *source.info
+		}
+		if got := resolveVersion(devVersion, source.info); got != source.want {
+			t.Errorf("info=%+v: resolveVersion(devVersion) = %q, want %q", source.info, got, source.want)
+		}
+		for _, version := range injected {
+			if got := resolveVersion(version, source.info); got != version {
+				t.Errorf("info=%+v: resolveVersion(%q) = %q, want it unchanged", source.info, version, got)
 			}
-		})
+		}
+		if source.info != nil && !reflect.DeepEqual(*source.info, given) {
+			t.Errorf("info changed to %+v", source.info)
+		}
 	}
 }
 
