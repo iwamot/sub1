@@ -16,6 +16,7 @@ package block
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -264,12 +265,7 @@ func freeSeparator(lines [][]byte, sep []byte) []byte {
 
 // holds reports whether any line is exactly s.
 func holds(lines [][]byte, s []byte) bool {
-	for _, line := range lines {
-		if bytes.Equal(line, s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(lines, func(line []byte) bool { return bytes.Equal(line, s) })
 }
 
 // plural writes a count with its noun, as "1 line" or "3 lines".
