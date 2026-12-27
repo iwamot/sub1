@@ -9,7 +9,7 @@ import (
 )
 
 // Generated inputs run in ordinary go test, so CI checks the properties as
-// well as the explicit examples. A fixed seed makes failures reproducible.
+// well as the enumerated inputs. A fixed seed makes failures reproducible.
 func propertyConfig() *quick.Config {
 	return &quick.Config{MaxCount: 1000, Rand: rand.New(rand.NewSource(1))}
 }
