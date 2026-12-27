@@ -345,13 +345,6 @@ Two things ride on top of those shapes and are not part of them. A line that end
 
 The input is stable as well: the old and new blocks each closed by a separator line, `-n` and `-d` as described above, and an empty new block deleting the old one. Later versions may add options, and an option may bring output lines and exit codes of its own. A call that uses none of them keeps the shapes above and its exit code, and a new way of reading the input comes with an option of its own rather than changing how input without one is read.
 
-## Out of scope
-
-- Regular expressions. The blocks are literal bytes.
-- Editing more than one file per call. Run `sub1` once per file.
-- Reading the text to edit from stdin. stdin carries the blocks; the file to edit is named on the command line and rewritten in place.
-- Line numbers. A stretch is found by the text it starts and ends with, never by its line numbers, which go stale with every edit above it. Without `--range`, `sub1` only replaces text it was shown, so it never removes more than you wrote in the old block, plus the one line break that follows each occurrence when an empty new block deletes whole lines.
-
 ## License
 
 MIT
