@@ -996,11 +996,8 @@ func overlap(line, old []byte) int {
 		// from both sides, the same as asking that the tail end no further
 		// than the whole of old plus the slack past where the head began.
 		for k := i + p; k <= len(line) && k <= i+len(old)+gapSlack; k++ {
-			s := min(suffixes[k], len(old)-p)
-			if s == 0 || k-s < i+p {
-				continue
-			}
-			best = max(best, p+s)
+			// A tail that reaches back into the head counts from its end.
+			best = max(best, p+min(suffixes[k], len(old)-p, k-i-p))
 		}
 	}
 	return best
