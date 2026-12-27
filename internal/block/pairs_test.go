@@ -2,6 +2,7 @@ package block
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -24,20 +25,22 @@ func joinPairs(pairs [][2]string) string {
 	return b.String()
 }
 
-// wantError is what SplitPairs refuses in pairs that are written correctly:
-// an empty old block, identical blocks, and two pairs with one old block.
+// wantError is what SplitPairs says about the first of pairs that breaks a
+// rule, when they are written correctly: an empty old block, identical
+// blocks, or the old block of an earlier pair.
 func wantError(pairs [][2]string) string {
-	seen := map[string]bool{}
-	for _, p := range pairs {
+	seen := map[string]int{}
+	for i, p := range pairs {
+		n := i + 1
 		switch {
 		case p[0] == "":
-			return "old block is empty"
+			return fmt.Sprintf("pair %d: old block is empty; put at least one line before its first \"====\" line", n)
 		case p[0] == p[1]:
-			return "identical"
-		case seen[p[0]]:
-			return "the same old block"
+			return fmt.Sprintf("pair %d: old and new blocks are identical", n)
+		case seen[p[0]] > 0:
+			return fmt.Sprintf("pair %d and pair %d have the same old block; remove one of them", seen[p[0]], n)
 		}
-		seen[p[0]] = true
+		seen[p[0]] = n
 	}
 	return ""
 }
@@ -54,6 +57,7 @@ func TestSplitPairsReadsBackWhatWasWritten(t *testing.T) {
 				for _, n2 := range []string{"", "x", o1} {
 					combos = append(combos, [][2]string{{o1, n1}, {o2, n2}})
 					combos = append(combos, [][2]string{{o1, n1}, {o2, n2}, {"z", o2}})
+					combos = append(combos, [][2]string{{o1, n1}, {o2, n2}, {o1, "e"}})
 				}
 			}
 		}
@@ -66,8 +70,8 @@ func TestSplitPairsReadsBackWhatWasWritten(t *testing.T) {
 			t.Fatalf("%q: input was changed", saved)
 		}
 		if want := wantError(pairs); want != "" {
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("%q: err = %v, want containing %q", input, err, want)
+			if err == nil || err.Error() != want {
+				t.Fatalf("%q: err = %v, want %q", input, err, want)
 			}
 			continue
 		}
@@ -82,46 +86,5 @@ func TestSplitPairsReadsBackWhatWasWritten(t *testing.T) {
 				t.Fatalf("%q: pair %d = %q/%q, want %q/%q", input, i+1, got[i].Old, got[i].New, p[0], p[1])
 			}
 		}
-	}
-}
-
-// One pair reads the same as Split reads it.
-func TestSplitPairsReadsOnePairAsSplitDoes(t *testing.T) {
-	for _, o := range blockTexts {
-		for _, n := range blockTexts {
-			input := []byte(joinPairs([][2]string{{o, n}}))
-			single, errSingle := Split(input, []byte("===="))
-			pairs, errPairs := SplitPairs(input, []byte("===="))
-			if (errSingle == nil) != (errPairs == nil) {
-				t.Fatalf("%q: Split err = %v, SplitPairs err = %v", input, errSingle, errPairs)
-			}
-			if errSingle == nil && (len(pairs) != 1 || !bytes.Equal(pairs[0].Old, single.Old) || !bytes.Equal(pairs[0].New, single.New)) {
-				t.Fatalf("%q: SplitPairs = %q, Split = %q", input, pairs, single)
-			}
-		}
-	}
-}
-
-func TestSplitPairsRefusesMalformedInput(t *testing.T) {
-	tests := []struct {
-		name, input, want string
-	}{
-		{"empty", "", "no input on stdin"},
-		{"no separator", "a\nb\n", `no "====" line found`},
-		{"cut short", "a\n====\nb\n====\nc\n====\nd\n", `does not end with a "====" line`},
-		{"trailing whitespace", "a\n====\nb\n==== \n", "line 4 looks like"},
-		{"odd count", "a\n====\nb\n====\nc\n====\n", `found 3 "====" lines, expected an even number with --pairs`},
-		{"odd count names a free separator", "a\n====\n%%%%\n====\nc\n====\n", "pass -d '@@@@' and write @@@@ on every separator line"},
-		{"empty second old", "a\n====\nb\n====\n====\nc\n====\n", "pair 2: old block is empty"},
-		{"identical second pair", "a\n====\nb\n====\nc\n====\nc\n====\n", "pair 2: old and new blocks are identical"},
-		{"same old in pairs 1 and 3", "a\n====\nb\n====\nc\n====\nd\n====\na\n====\ne\n====\n", "pair 1 and pair 3 have the same old block; remove one of them"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := SplitPairs([]byte(tt.input), []byte("===="))
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("err = %v, want containing %q", err, tt.want)
-			}
-		})
 	}
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // oracleContents are every string of up to five bytes over "a", "b", CR and
-// LF, and the longer contents the examples used to spell out.
+// LF, and longer contents that read like files.
 func oracleContents() [][]byte {
 	out := [][]byte{{}}
 	frontier := [][]byte{{}}
@@ -33,7 +33,7 @@ func oracleContents() [][]byte {
 }
 
 // oracleOlds are every string of up to three bytes over the same bytes, and
-// the old blocks the examples used.
+// longer old blocks that match them.
 func oracleOlds() [][]byte {
 	var out [][]byte
 	frontier := [][]byte{{}}
@@ -86,7 +86,7 @@ func TestLinesAgreesWithAScanFromTheLeft(t *testing.T) {
 }
 
 // With a new block that is not empty, Replace is bytes.ReplaceAll. Deletion
-// has rules of its own, pinned by the examples in occur_test.go.
+// has rules of its own, in deletion_test.go.
 func TestReplaceAgreesWithReplaceAll(t *testing.T) {
 	for _, content := range oracleContents() {
 		for _, old := range oracleOlds() {
@@ -168,8 +168,8 @@ func TestMaskBeforeBlanksOnlyThePrefix(t *testing.T) {
 	}
 }
 
-// HintAs says what Hint says, with the block called by the name it is given.
-// The contents here hold no "old block" of their own to quote, so every one
+// HintAs says the same whatever the block is called, but for its name. The
+// contents here hold no "old block" of their own to quote, so every one
 // in the hint is a name.
 func TestHintAsNamesTheBlock(t *testing.T) {
 	contents := append(oracleContents(), []byte("  foo bar\nbaz\n"), []byte("a\nb\nc\nd\n"), []byte("x\r\ny\nz\r\n"))
@@ -180,7 +180,7 @@ func TestHintAsNamesTheBlock(t *testing.T) {
 			if bytes.Contains(content, old) {
 				continue
 			}
-			hint := Hint(content, old)
+			hint := HintAs(content, old, "old block")
 			got := HintAs(content, old, "end block")
 			if want := strings.ReplaceAll(hint, "old block", "end block"); got != want {
 				t.Fatalf("HintAs(%q, %q) = %q, want %q", content, old, got, want)

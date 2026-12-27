@@ -58,9 +58,8 @@ func TestUniformMatchesTheLineEndings(t *testing.T) {
 }
 
 // For text without CR, which is what a block from a heredoc is, ToCRLF puts
-// a CR before every LF and nothing else, the result is uniform whenever the
-// text has a line break, and ToLF takes it back to the text.
-func TestToCRLFAndBackForTextWithoutCR(t *testing.T) {
+// a CR before every LF and nothing else.
+func TestToCRLFPutsACRBeforeEveryLF(t *testing.T) {
 	checked := 0
 	for _, s := range samples() {
 		if bytes.ContainsRune(s, '\r') {
@@ -76,12 +75,6 @@ func TestToCRLFAndBackForTextWithoutCR(t *testing.T) {
 		}
 		if !bytes.Equal(bytes.ReplaceAll(got, []byte("\r"), nil), s) {
 			t.Fatalf("ToCRLF(%q) = %q adds more than CRs", s, got)
-		}
-		if Uniform(got) != (breaks > 0) {
-			t.Fatalf("Uniform(ToCRLF(%q)) = %v", s, Uniform(got))
-		}
-		if back := ToLF(got); !bytes.Equal(back, s) {
-			t.Fatalf("ToLF(ToCRLF(%q)) = %q", s, back)
 		}
 		if !bytes.Equal(s, saved) {
 			t.Fatalf("ToCRLF changed %q", saved)

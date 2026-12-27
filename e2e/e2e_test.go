@@ -1,7 +1,7 @@
-// Package e2e exercises the compiled sub1 binary as a subprocess. Unit tests
-// in the main package call run() directly; these tests build the actual
-// artifact and verify exit codes, stdin handling, stdout/stderr routing, and
-// on-disk effects through a real os.Exec boundary.
+// Package e2e exercises the compiled sub1 binary as a subprocess. The other
+// packages test pure functions only; these tests build the actual artifact
+// and verify exit codes, stdin handling, stdout/stderr routing, and on-disk
+// effects through a real os.Exec boundary.
 package e2e
 
 import (
