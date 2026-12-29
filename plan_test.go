@@ -124,22 +124,136 @@ func TestParseEditReadsTheBlocksTheFlagsAskFor(t *testing.T) {
 	}
 }
 
+// modelFiles is every file of up to four of these pieces, which leaves some
+// with one kind of line ending and some with several.
+func modelFiles() []string {
+	files := []string{""}
+	from := 0
+	for range 4 {
+		to := len(files)
+		for _, file := range files[from:to] {
+			for _, piece := range []string{"a", "b", "\n", "\r\n", "\r"} {
+				files = append(files, file+piece)
+			}
+		}
+		from = to
+	}
+	return files
+}
+
+var (
+	modelOlds = []string{"a", "b", "aa", "ab", "\n", "\n\n", "a\n", "\nb", "a\nb", "a\r\n", "\r"}
+	modelNews = []string{"", "a", "x\n", "x\ny", "\r"}
+)
+
+// span is a part of a file and what is to stand in its place.
+type span struct {
+	from, to int
+	new      string
+}
+
+// spansOf is where old stands in file, each to become new.
+func spansOf(file, old, new string) []span {
+	var spans []span
+	for at := 0; ; {
+		next := strings.Index(file[at:], old)
+		if next < 0 {
+			return spans
+		}
+		at += next + len(old)
+		spans = append(spans, span{at - len(old), at, new})
+	}
+}
+
+// rewritten is file with the spans replaced. One that is deleted from the
+// start of a line to its end takes the line break with it, unless the next
+// span has a part of that.
+func rewritten(file string, spans []span) string {
+	out, at := "", 0
+	for i, s := range spans {
+		out += file[at:s.from] + s.new
+		at = s.to
+		startsLine := s.from == 0 || file[s.from-1] == '\n'
+		if s.new != "" || !startsLine || file[s.to-1] == '\n' {
+			continue
+		}
+		for _, br := range []string{"\n", "\r\n"} {
+			end := s.to + len(br)
+			if strings.HasPrefix(file[s.to:], br) && (i+1 == len(spans) || spans[i+1].from >= end) {
+				at = end
+			}
+		}
+	}
+	return out + file[at:]
+}
+
+// asWrittenIn gives the blocks the line endings they have in file: CRLF when
+// all of its lines end with that and no block holds a CR.
+func asWrittenIn(file string, blocks ...string) []string {
+	lf := strings.Count(strings.ReplaceAll(file, "\r\n", ""), "\n")
+	if !strings.Contains(file, "\r\n") || lf > 0 || strings.Contains(strings.Join(blocks, ""), "\r") {
+		return blocks
+	}
+	out := make([]string, len(blocks))
+	for i, b := range blocks {
+		out[i] = strings.ReplaceAll(b, "\n", "\r\n")
+	}
+	return out
+}
+
+// checkModel holds a plan to the spans that are to be replaced, or to a
+// refusal.
+func checkModel(t *testing.T, e edit, file string, spans []span, refused bool) {
+	t.Helper()
+	p := planOf(t, e, file)
+	if p.refused != refused {
+		t.Fatalf("%q: %q: %+v, want refused = %v", file, e, p, refused)
+	}
+	if refused {
+		return
+	}
+	if want := rewritten(file, spans); string(p.content) != want {
+		t.Fatalf("%q: %q = %q, want %q", file, e, p.content, want)
+	}
+}
+
 // Every occurrence is replaced when there are as many as expected, and
 // nothing is otherwise.
 func TestACountedEditReplacesAllOrRefuses(t *testing.T) {
-	for _, file := range planFiles() {
-		for _, old := range planOlds {
-			for _, new := range planNews {
+	for _, file := range modelFiles() {
+		for _, old := range modelOlds {
+			for _, new := range modelNews {
+				b := asWrittenIn(file, old, new)
+				spans := spansOf(file, b[0], b[1])
 				for expected := 1; expected <= 3; expected++ {
-					p := planOf(t, countedEdit{blocksOf(old, new), expected}, file)
-					if p.refused != (strings.Count(file, old) != expected) {
-						t.Fatalf("%q: %d of %q: %+v", file, expected, old, p)
+					checkModel(t, countedEdit{blocksOf(old, new), expected}, file, spans, len(spans) != expected)
+				}
+			}
+		}
+	}
+}
+
+// Pairs change the file as it is, all at once, and only when each has one
+// place of its own.
+func TestPairsReplaceTheirPlacesInTheFileAsItIs(t *testing.T) {
+	for _, file := range modelFiles() {
+		for _, first := range modelOlds {
+			for _, second := range modelOlds {
+				if first == second {
+					// parseEdit refuses these.
+					continue
+				}
+				for i, new := range modelNews {
+					other := modelNews[(i+1)%len(modelNews)]
+					if i%2 == 1 {
+						other = ""
 					}
-					// An empty new block also takes the line, which is
-					// occur's to check.
-					if want := strings.ReplaceAll(file, old, new); !p.refused && new != "" && string(p.content) != want {
-						t.Fatalf("%q: %q to %q = %q, want %q", file, old, new, p.content, want)
-					}
+					b := asWrittenIn(file, first, new, second, other)
+					one, two := spansOf(file, b[0], b[1]), spansOf(file, b[2], b[3])
+					spans := slices.Concat(one, two)
+					slices.SortFunc(spans, func(a, b span) int { return a.from - b.from })
+					refused := len(one) != 1 || len(two) != 1 || spans[0].to > spans[1].from
+					checkModel(t, pairsEdit{blocksOf(first, new), blocksOf(second, other)}, file, spans, refused)
 				}
 			}
 		}
@@ -216,38 +330,27 @@ func TestASinglePairIsTheEditOfItsBlocks(t *testing.T) {
 	}
 }
 
-// A stretch is replaced as it would be if it were written out in full as the
-// old block, and only when its start is one place with an end after it.
-func TestARangeIsTheEditOfItsWholeStretch(t *testing.T) {
-	made := 0
-	for _, file := range planFiles() {
-		for _, start := range planOlds {
-			for _, end := range planOlds {
-				at := strings.Index(file, start)
-				length := -1
-				if strings.Count(file, start) == 1 {
-					length = strings.Index(file[at+len(start):], end)
-				}
-				for _, new := range planNews {
-					p := planOf(t, rangeOf(start, end, new), file)
-					if p.refused != (length < 0) {
-						t.Fatalf("%q: %q through %q: %+v", file, start, end, p)
+// A stretch goes from its start, which has to be one place, through the first
+// end after it, and is replaced as a whole.
+func TestARangeReplacesTheWholeStretch(t *testing.T) {
+	for _, file := range modelFiles() {
+		for _, start := range modelOlds {
+			for _, end := range modelOlds {
+				for _, new := range modelNews {
+					b := asWrittenIn(file, start, end, new)
+					spans := spansOf(file, b[0], b[2])
+					refused := len(spans) != 1
+					if !refused {
+						ends := spansOf(file[spans[0].to:], b[1], "")
+						refused = len(ends) == 0
+						if !refused {
+							spans[0].to += ends[0].to
+						}
 					}
-					if p.refused {
-						continue
-					}
-					made++
-					whole := file[at : at+len(start)+length+len(end)]
-					want := planOf(t, countedEdit{blocksOf(whole, new), 1}, file)
-					if string(p.content) != string(want.content) {
-						t.Fatalf("%q: %q through %q to %q = %q, want %q", file, start, end, new, p.content, want.content)
-					}
+					checkModel(t, rangeOf(start, end, new), file, spans, refused)
 				}
 			}
 		}
-	}
-	if made == 0 {
-		t.Fatal("no stretch was replaced")
 	}
 }
 
