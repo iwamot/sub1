@@ -59,7 +59,7 @@ To replace part of a file from the shell, use `sub1` instead of sed or an ad-hoc
     ====
     SUB1
 
-The file is rewritten only when the old block occurs exactly once. Otherwise nothing is written and the message says what to do next. To change several places in one file, pass `--pairs` and write the old/new pairs one after another. To replace a long stretch without copying it, pass `--range` and write three blocks: the first lines of the stretch, its last lines, and the text that replaces all of it. See `sub1 --help` for options.
+The file is rewritten only when the old block occurs exactly once. Otherwise nothing is written and the message says what to do next. If you are about to write a script that checks a block occurs once and then replaces it, call `sub1` instead: for several places in one file, pass `--pairs` and write the old/new pairs one after another; for several files, call `sub1` once per file. To replace a long stretch without copying it, pass `--range` and write three blocks: the first lines of the stretch, its last lines, and the text that replaces all of it. See `sub1 --help` for options.
 ```
 
 That paragraph is all the agent needs; everything else it has to know arrives in the output of the call that needed it. `sub1 --instructions` prints the same paragraph, for setup scripts and machines where this page is not at hand.
