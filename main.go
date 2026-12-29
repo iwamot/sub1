@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -12,9 +11,6 @@ import (
 	"strings"
 
 	"github.com/iwamot/sub1/internal/atomicfile"
-	"github.com/iwamot/sub1/internal/block"
-	"github.com/iwamot/sub1/internal/crlf"
-	"github.com/iwamot/sub1/internal/occur"
 )
 
 // The exit codes separate the three things that can go wrong, because each
@@ -287,162 +283,6 @@ func readTarget(path string) ([]byte, error) {
 	return content, nil
 }
 
-// mismatchLines reports one count that is not the expected one: the count
-// line that count builds, and the hint that may follow it.
-// noun is what the hint calls the block.
-func mismatchLines(count func(hinted bool) string, content, old, lfOld []byte, lines []int, expected int, asCRLF bool, noun string) []string {
-	// The hint is worked out first: a count line that is followed by one
-	// leaves out the suggestion to read the file that it would otherwise
-	// end with.
-	hint := ""
-	if len(lines) < expected {
-		// Mask takes the occurrences that were found out of the way, before
-		// the fold, so that the hint describes what is missing rather than a
-		// match that is already there.
-		hintContent := occur.Mask(content, old)
-		if asCRLF {
-			hintContent = crlf.ToLF(hintContent)
-		}
-		hint = occur.HintAs(hintContent, lfOld, noun)
-	} else {
-		// Nothing is missing here. What helps instead is telling the places
-		// that were found apart, to widen the block around one.
-		hint = occur.Surroundings(content, old)
-	}
-	out := []string{"sub1: " + count(hint != "")}
-	if hint != "" {
-		out = append(out, "  hint: "+hint)
-	}
-	return out
-}
-
-// runPairs is run for --pairs: every pair is checked against the file as it
-// is, and the file is written once, only when every old block occurs exactly
-// once and no two of them share text. A pair that fails is reported with its
-// number and the report a single replacement would give, and every failing
-// pair is reported, so that one call says all there is to fix.
-func runPairs(a cliArgs, input []byte, stdout, stderr io.Writer) int {
-	pairs, err := block.SplitPairs(input, []byte(a.separator))
-	if err != nil {
-		fmt.Fprintln(stderr, "sub1:", err)
-		return exitUsage
-	}
-	content, err := readTarget(a.path)
-	if err != nil {
-		fmt.Fprintln(stderr, "sub1:", err)
-		return exitFile
-	}
-	asCRLF := crlf.Uniform(content)
-	for _, p := range pairs {
-		if bytes.ContainsRune(p.Old, '\r') || bytes.ContainsRune(p.New, '\r') {
-			asCRLF = false
-		}
-	}
-	type pair struct {
-		label    string
-		old, new []byte
-		lines    []int
-	}
-	checked := make([]pair, len(pairs))
-	var report []string
-	for i, p := range pairs {
-		old, new := p.Old, p.New
-		if asCRLF {
-			old, new = crlf.ToCRLF(old), crlf.ToCRLF(new)
-		}
-		label := fmt.Sprintf("%s: pair %d", a.path, i+1)
-		lines := occur.Lines(content, old)
-		checked[i] = pair{label, old, new, lines}
-		if len(lines) != 1 {
-			count := func(hinted bool) string { return occur.PairMismatch(label, lines, hinted) }
-			report = append(report, mismatchLines(count, content, old, p.Old, lines, 1, asCRLF, "old block")...)
-		}
-	}
-	if len(report) > 0 {
-		fmt.Fprintln(stderr, strings.Join(report, "\n"))
-		return exitMismatch
-	}
-	sets := make([][]occur.Edit, len(checked))
-	for i, p := range checked {
-		sets[i] = occur.Edits(content, p.old, p.new)
-	}
-	edits, overlap := occur.Merge(content, sets)
-	if overlap != nil {
-		fmt.Fprintf(stderr, "sub1: %s: pair %d overlaps pair %d at line %d; shorten one of the two old blocks so they do not share text\n",
-			a.path, overlap.Second+1, overlap.First+1, overlap.Line)
-		return exitMismatch
-	}
-	if err := atomicfile.WriteFile(a.path, occur.Apply(content, edits)); err != nil {
-		fmt.Fprintln(stderr, "sub1:", fileError(a.path, err))
-		return exitFile
-	}
-	for _, p := range checked {
-		var notes []string
-		if asCRLF {
-			notes = append(notes, "CRLF")
-		}
-		notes = append(notes, occur.Notes(content, p.old, p.new)...)
-		fmt.Fprintln(stdout, occur.Summary(p.label, p.lines, notes))
-	}
-	return exitOK
-}
-
-// runRange is run for --range: the stretch from the start block through the
-// first end block after it is replaced by the new block. The start block has
-// to occur exactly once, which is what makes the stretch one place, and the
-// lines it covered are always reported, since they were never shown in full.
-func runRange(a cliArgs, input []byte, stdout, stderr io.Writer) int {
-	r, err := block.SplitRange(input, []byte(a.separator))
-	if err != nil {
-		fmt.Fprintln(stderr, "sub1:", err)
-		return exitUsage
-	}
-	content, err := readTarget(a.path)
-	if err != nil {
-		fmt.Fprintln(stderr, "sub1:", err)
-		return exitFile
-	}
-	start, end, new := r.Start, r.End, r.New
-	asCRLF := crlf.Uniform(content) && !bytes.ContainsRune(start, '\r') && !bytes.ContainsRune(end, '\r') && !bytes.ContainsRune(new, '\r')
-	if asCRLF {
-		start, end, new = crlf.ToCRLF(start), crlf.ToCRLF(end), crlf.ToCRLF(new)
-	}
-	st := occur.FindStretch(content, start, end)
-	if len(st.Starts) != 1 {
-		count := func(hinted bool) string { return occur.StartMismatch(a.path, st.Starts, hinted) }
-		fmt.Fprintln(stderr, strings.Join(mismatchLines(count, content, start, r.Start, st.Starts, 1, asCRLF, "start block"), "\n"))
-		return exitMismatch
-	}
-	if st.End < 0 {
-		if len(st.Before) > 0 {
-			fmt.Fprintln(stderr, "sub1: "+occur.EndMismatch(a.path, st.Starts[0], st.Before, false))
-			return exitMismatch
-		}
-		// The hint looks only after the start block, where the end block
-		// has to be.
-		count := func(hinted bool) string { return occur.EndMismatch(a.path, st.Starts[0], nil, hinted) }
-		after := occur.MaskBefore(content, st.Begin+len(start))
-		fmt.Fprintln(stderr, strings.Join(mismatchLines(count, after, end, r.End, nil, 1, asCRLF, "end block"), "\n"))
-		return exitMismatch
-	}
-	// The stretch occurs once in the file, as FindStretch explains, so it
-	// can be replaced as an old block would be, deleting whole lines the
-	// same way when the new block is empty.
-	old := content[st.Begin:st.End]
-	if err := atomicfile.WriteFile(a.path, occur.Replace(content, old, new)); err != nil {
-		fmt.Fprintln(stderr, "sub1:", fileError(a.path, err))
-		return exitFile
-	}
-	var notes []string
-	if asCRLF {
-		notes = append(notes, "CRLF")
-	}
-	notes = append(notes, occur.Notes(content, old, new)...)
-	first, last := st.Lines(content)
-	fmt.Fprintln(stdout, occur.RangeSummary(a.path, first, last, notes))
-	return exitOK
-}
-
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -483,48 +323,25 @@ func run(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sub1:", fileError("stdin", err))
 		return exitFile
 	}
-	if a.pairs {
-		return runPairs(a, input, stdout, stderr)
-	}
-	if a.rangeMode {
-		return runRange(a, input, stdout, stderr)
-	}
-	blocks, err := block.Split(input, []byte(a.separator))
+	e, err := parseEdit(a, input)
 	if err != nil {
 		fmt.Fprintln(stderr, "sub1:", err)
 		return exitUsage
 	}
-
 	content, err := readTarget(a.path)
 	if err != nil {
 		fmt.Fprintln(stderr, "sub1:", err)
 		return exitFile
 	}
-	// The blocks come from a heredoc and end their lines with LF. A file
-	// that ends every line with CRLF is edited as CRLF: both blocks are
-	// converted before matching, and the hint that has to compare them, the
-	// one for a count that fell short, is handed the LF forms instead so
-	// that line endings do not drown out the real difference.
-	old, new := blocks.Old, blocks.New
-	asCRLF := crlf.Uniform(content) && !bytes.ContainsRune(old, '\r') && !bytes.ContainsRune(new, '\r')
-	if asCRLF {
-		old, new = crlf.ToCRLF(old), crlf.ToCRLF(new)
-	}
-	lines := occur.Lines(content, old)
-	if len(lines) != a.expected {
-		count := func(hinted bool) string { return occur.Mismatch(a.path, lines, a.expected, hinted) }
-		fmt.Fprintln(stderr, strings.Join(mismatchLines(count, content, old, blocks.Old, lines, a.expected, asCRLF, "old block"), "\n"))
+	p := e.plan(a.path, content)
+	if p.refused {
+		fmt.Fprintln(stderr, p.report)
 		return exitMismatch
 	}
-	if err := atomicfile.WriteFile(a.path, occur.Replace(content, old, new)); err != nil {
+	if err := atomicfile.WriteFile(a.path, p.content); err != nil {
 		fmt.Fprintln(stderr, "sub1:", fileError(a.path, err))
 		return exitFile
 	}
-	var notes []string
-	if asCRLF {
-		notes = append(notes, "CRLF")
-	}
-	notes = append(notes, occur.Notes(content, old, new)...)
-	fmt.Fprintln(stdout, occur.Summary(a.path, lines, notes))
+	fmt.Fprintln(stdout, p.report)
 	return exitOK
 }
