@@ -14,10 +14,12 @@ go fix ./...
 gofmt -w .
 go vet ./...
 staticcheck ./...
+# -count=1 keeps Go from answering out of its test cache: the tests in e2e
+# build the binary, and the cache does not see that it changed.
 if [[ -n "$CI" ]]; then
-  go test ./... -coverprofile=coverage.out
+  go test -count=1 ./... -coverprofile=coverage.out
 else
-  go test ./... -cover
+  go test -count=1 ./... -cover
 fi
 trap 'rm -rf dist' EXIT
 goreleaser release --snapshot --clean
