@@ -20,6 +20,9 @@ func bare(err error) error {
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
 		return pe.Err
 	}
+	if le, ok := errors.AsType[*os.LinkError](err); ok {
+		return le.Err
+	}
 	return err
 }
 
@@ -95,7 +98,10 @@ func WriteFile(path string, data []byte) error {
 		return err
 	}
 	if err := os.Rename(tmpName, real); err != nil {
-		return err
+		// A file that is a mount point of its own, as one bound into a
+		// container is, can be written but not replaced, and so can another
+		// user's file in a directory with the sticky bit.
+		return fmt.Errorf("cannot replace the file: %w", bare(err))
 	}
 	committed = true
 

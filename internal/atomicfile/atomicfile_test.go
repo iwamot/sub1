@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -22,6 +23,13 @@ func TestBareLeavesOnlyTheCause(t *testing.T) {
 					if got := bare(wrapped); got != cause {
 						t.Errorf("bare(%v) = %v, want %v", wrapped, got, cause)
 					}
+				}
+			}
+			// A rename names two paths.
+			err := &os.LinkError{Op: op, Old: "/d/.sub1-1", New: "/d/f.txt", Err: cause}
+			for _, wrapped := range []error{err, fmt.Errorf("wrapped: %w", err)} {
+				if got := bare(wrapped); got != cause {
+					t.Errorf("bare(%v) = %v, want %v", wrapped, got, cause)
 				}
 			}
 		}
