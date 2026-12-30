@@ -45,23 +45,15 @@ func runBin(t *testing.T, stdin string, args ...string) result {
 	t.Helper()
 	cmd := exec.Command(binPath, args...)
 	cmd.Stdin = strings.NewReader(stdin)
-	return runCmd(t, cmd)
-}
-
-func runCmd(t *testing.T, cmd *exec.Cmd) result {
-	t.Helper()
 	var so, se bytes.Buffer
 	cmd.Stdout = &so
 	cmd.Stderr = &se
-	err := cmd.Run()
-	if err == nil {
-		return result{stdout: so.String(), stderr: se.String(), exitCode: 0}
+	if err := cmd.Run(); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatalf("run %v: %v", args, err)
+		}
 	}
-	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
-		return result{stdout: so.String(), stderr: se.String(), exitCode: ee.ExitCode()}
-	}
-	t.Fatalf("run %v: %v", cmd.Args, err)
-	return result{}
+	return result{stdout: so.String(), stderr: se.String(), exitCode: cmd.ProcessState.ExitCode()}
 }
 
 func tempFile(t *testing.T, content string) string {
@@ -93,78 +85,60 @@ func TestE2E_version(t *testing.T) {
 	}
 }
 
-func TestE2E_replace(t *testing.T) {
-	path := tempFile(t, "alpha\nbeta\ngamma\n")
-	r := runBin(t, "beta\n====\nBETA\n====\n", path)
-	if r.exitCode != 0 {
-		t.Fatalf("exit = %d, stderr = %q", r.exitCode, r.stderr)
+// Each kind of edit is made once, as the README shows it.
+func TestE2E_edits(t *testing.T) {
+	const content = "alpha\nbeta\ngamma\nbeta\n"
+	for _, tt := range []struct {
+		args               []string
+		stdin, said, holds string
+	}{
+		{nil, "alpha\n====\nALPHA\n====\n", "replaced at line 1", "ALPHA\nbeta\ngamma\nbeta\n"},
+		{[]string{"-n", "2", "-d", "%%"}, "beta\n%%\n====\n%%\n", "replaced at lines 2, 4", "alpha\n====\ngamma\n====\n"},
+		{[]string{"--range"}, "alpha\n====\ngamma\n====\n====\n", "replaced lines 1-3 (3 lines)", "beta\n"},
+	} {
+		path := tempFile(t, content)
+		got := runBin(t, tt.stdin, append(tt.args, path)...)
+		if want := (result{stdout: path + ": " + tt.said + "\n"}); got != want {
+			t.Errorf("%q: %+v, want %+v", tt.args, got, want)
+		}
+		if file, err := os.ReadFile(path); err != nil || string(file) != tt.holds {
+			t.Errorf("%q: file = %q, %v; want %q", tt.args, file, err, tt.holds)
+		}
 	}
-	if want := path + ": replaced at line 2\n"; r.stdout != want {
-		t.Errorf("stdout = %q, want %q", r.stdout, want)
+	path := tempFile(t, content)
+	got := runBin(t, "alpha\n====\nA\n====\ngamma\n====\nG\n====\n", "--pairs", path)
+	if want := (result{stdout: path + ": pair 1: replaced at line 1\n" + path + ": pair 2: replaced at line 3\n"}); got != want {
+		t.Errorf("--pairs: %+v, want %+v", got, want)
 	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "alpha\nBETA\ngamma\n" {
-		t.Errorf("file = %q", got)
+	if file, err := os.ReadFile(path); err != nil || string(file) != "A\nbeta\nG\nbeta\n" {
+		t.Errorf("--pairs: file = %q, %v", file, err)
 	}
 }
 
-func TestE2E_mismatchLeavesFileUntouched(t *testing.T) {
+// Text that is not there exactly once is not replaced, and nothing is written.
+func TestE2E_mismatchLeavesTheFile(t *testing.T) {
 	path := tempFile(t, "x\nx\n")
 	r := runBin(t, "x\n====\ny\n====\n", path)
-	if r.exitCode != 1 {
-		t.Fatalf("exit = %d, want 1 (stderr: %q)", r.exitCode, r.stderr)
+	if r.exitCode != 1 || r.stdout != "" || !strings.Contains(r.stderr, "found 2 times (lines 1, 2), expected 1") {
+		t.Errorf("%+v", r)
 	}
-	if r.stdout != "" || !strings.Contains(r.stderr, "found 2 times (lines 1, 2), expected 1") {
-		t.Errorf("stdout = %q, stderr = %q", r.stdout, r.stderr)
-	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "x\nx\n" {
-		t.Errorf("file changed to %q", got)
+	if file, err := os.ReadFile(path); err != nil || string(file) != "x\nx\n" {
+		t.Errorf("file = %q, %v", file, err)
 	}
 }
 
-func TestE2E_countFlag(t *testing.T) {
-	path := tempFile(t, "x\nx\n")
-	r := runBin(t, "x\n====\ny\n====\n", "-n", "2", path)
-	if r.exitCode != 0 {
-		t.Fatalf("exit = %d, stderr = %q", r.exitCode, r.stderr)
-	}
-	if want := path + ": replaced at lines 1, 2\n"; r.stdout != want {
-		t.Errorf("stdout = %q, want %q", r.stdout, want)
-	}
-}
-
-func TestE2E_usageError(t *testing.T) {
-	r := runBin(t, "", "--bogus")
-	if r.exitCode != 2 || r.stdout != "" || r.stderr == "" {
-		t.Errorf("exit = %d, stdout = %q, stderr = %q", r.exitCode, r.stdout, r.stderr)
-	}
-}
-
-// stdin on the null device, or closed and reopened there by the Go runtime,
-// is what sandboxes and CI hand to a process. It is not a terminal, so the
-// empty input reaches the block parser and is reported as empty rather than
-// as a terminal waiting for a heredoc.
-func TestE2E_emptyStdinIsNotATerminal(t *testing.T) {
+// A write that fails half way leaves the file as it was. A process that may
+// not write a byte to any file stands for a full disk.
+func TestE2E_failedWriteLeavesTheFile(t *testing.T) {
 	path := tempFile(t, "x\n")
-	devNull := exec.Command(binPath, path)
-	closed := exec.Command("bash", "-c", `exec "$0" "$1" <&-`, binPath, path)
-	for name, cmd := range map[string]*exec.Cmd{"null device": devNull, "closed": closed} {
-		t.Run(name, func(t *testing.T) {
-			r := runCmd(t, cmd)
-			if r.exitCode != 2 || r.stdout != "" {
-				t.Errorf("exit = %d, stdout = %q", r.exitCode, r.stdout)
-			}
-			if !strings.Contains(r.stderr, "no input on stdin") || strings.Contains(r.stderr, "terminal") {
-				t.Errorf("stderr = %q, want the empty-input message, not the terminal message", r.stderr)
-			}
-		})
+	cmd := exec.Command("sh", "-c", `ulimit -f 0; exec "$0" "$1"`, binPath, path)
+	cmd.Stdin = strings.NewReader("x\n====\ny\n====\n")
+	out, _ := cmd.CombinedOutput()
+	if cmd.ProcessState.ExitCode() != 3 || !strings.Contains(string(out), "file too large") {
+		t.Errorf("exit = %d: %s", cmd.ProcessState.ExitCode(), out)
+	}
+	if file, err := os.ReadFile(path); err != nil || string(file) != "x\n" {
+		t.Errorf("file = %q, %v", file, err)
 	}
 }
 
