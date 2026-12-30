@@ -3,28 +3,10 @@
 package atomicfile
 
 import (
-	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 )
-
-// modeBits is what os.Chmod can carry over from the original file: the
-// permission bits plus setuid, setgid, and sticky.
-const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
-
-// bare strips the wrapping the os errors come in, which names a path of its
-// own and leads with the operation that failed.
-func bare(err error) error {
-	if pe, ok := errors.AsType[*fs.PathError](err); ok {
-		return pe.Err
-	}
-	if le, ok := errors.AsType[*os.LinkError](err); ok {
-		return le.Err
-	}
-	return err
-}
 
 // WriteFile writes data to path by way of a temporary file in the same
 // directory, then renames it into place. Either the old contents or the new
@@ -40,76 +22,77 @@ func WriteFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	// Rename only needs write permission on the directory, so a read-only
-	// file would otherwise be replaced without complaint. Ask the OS for
-	// write access to the file itself first, so a file the caller cannot
-	// write stays as it is.
-	f, err := os.OpenFile(real, os.O_WRONLY, 0)
-	if err != nil {
-		// The read has already succeeded by the time this runs, so naming
-		// the operation tells this apart from a file that could not be read,
-		// which fails with the same words. Which way out to take is the
-		// caller's to choose, so both are named.
-		tail := ""
-		if errors.Is(err, fs.ErrPermission) {
-			tail = "; make it writable, or edit a copy"
-		}
-		return fmt.Errorf("cannot write the file: %w%s", bare(err), tail)
+	if err := checkWritable(real); err != nil {
+		return writeError(err)
 	}
-	f.Close()
 	dir := filepath.Dir(real)
+	if err := replace(real, dir, data, modeToKeep(info.Mode())); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
 
+// checkWritable asks the OS for write access to the file itself. Rename only
+// needs write permission on the directory, so a read-only file would
+// otherwise be replaced without complaint.
+func checkWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	// Nothing was written, so there is nothing a close could fail to keep.
+	defer f.Close()
+	return nil
+}
+
+// replace puts a new file with data and mode, made in dir, in the place of
+// the one at path, which is in dir too.
+func replace(path, dir string, data []byte, mode fs.FileMode) error {
 	tmp, err := os.CreateTemp(dir, ".sub1-*")
 	if err != nil {
-		// The temporary file's name means nothing to the caller; point at
-		// the directory, which is what needs write permission. The file
-		// being replaced is named by the caller, which puts it in front of
-		// every file error alike. The way out is the directory's mode, not
-		// the file's, which is why it differs from the one above.
-		tail := ""
-		if errors.Is(err, fs.ErrPermission) {
-			tail = "; make the directory writable"
-		}
-		return fmt.Errorf("cannot create a temporary file in %s: %w%s", dir, bare(err), tail)
+		return createError(dir, err)
 	}
-	tmpName := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			os.Remove(tmpName)
-		}
-	}()
+	// Once the file is renamed there is nothing at its old name to remove.
+	// One that cannot be removed after a failure stays behind, and the
+	// failure is what is reported.
+	defer os.Remove(tmp.Name())
+	if err := fill(tmp, data); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return replaceError(err)
+	}
+	return nil
+}
 
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+// fill writes data to f and closes it, whatever happens.
+func fill(f *os.File, data []byte) error {
+	// After the Close below this one does nothing, and after a failure the
+	// failure is what there is to report.
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
 		return err
 	}
 	// Flush to disk before the rename so a crash after the rename cannot
 	// leave an empty file at path. Killing the process alone does not lose
 	// buffered data; this guards against power loss and OS crashes.
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	if err := f.Sync(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, info.Mode()&modeBits); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, real); err != nil {
-		// A file that is a mount point of its own, as one bound into a
-		// container is, can be written but not replaced, and so can another
-		// user's file in a directory with the sticky bit.
-		return fmt.Errorf("cannot replace the file: %w", bare(err))
-	}
-	committed = true
+	return f.Close()
+}
 
-	// Persist the rename itself. Best effort: some filesystems reject
-	// fsync on a directory, and the rename has already happened.
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync()
-		d.Close()
+// syncDir persists a rename in dir. Best effort: some filesystems reject
+// fsync on a directory, and the rename has already happened.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
 	}
-	return nil
+	defer d.Close()
+	_ = d.Sync()
 }

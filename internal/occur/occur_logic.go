@@ -87,30 +87,44 @@ func Edits(content, old, new []byte) []Edit {
 	found := offsets(content, old)
 	edits := make([]Edit, 0, len(found))
 	for _, i := range found {
-		e := Edit{Start: i, OldEnd: i + len(old), New: new}
-		e.End = e.OldEnd
-		if len(new) == 0 && (i == 0 || content[i-1] == '\n') && !bytes.HasSuffix(old, newline) {
-			e.End += lineBreakLen(content[e.OldEnd:])
-		}
-		edits = append(edits, e)
+		end := i + len(old)
+		taken := breakTaken(content[:i], old, new, content[end:])
+		edits = append(edits, Edit{Start: i, OldEnd: end, End: end + taken, New: new})
 	}
 	return edits
+}
+
+// breakTaken is the length of the line break that is deleted along with old,
+// which stands between before and after, or 0 when none is.
+func breakTaken(before, old, new, after []byte) int {
+	if len(new) > 0 || !startsLine(before) || bytes.HasSuffix(old, newline) {
+		return 0
+	}
+	return lineBreakLen(after)
+}
+
+// startsLine reports whether what follows before in the file starts a line.
+func startsLine(before []byte) bool {
+	return len(before) == 0 || bytes.HasSuffix(before, newline)
 }
 
 // Apply returns content with the edits made, all against content as given.
 // The edits are in order and their old blocks do not overlap. A line break
 // that one edit would delete is kept when the next edit starts on it, so that
-// the next edit's old block is rewritten whole.
+// the next edit's old block is rewritten whole. An edit that reaches outside
+// what the one before it left of content is made on the part inside.
 func Apply(content []byte, edits []Edit) []byte {
 	var out []byte
 	pos := 0
 	for k, e := range edits {
-		out = append(out, content[pos:e.Start]...)
+		start := within(e.Start, pos, len(content))
+		out = append(out, content[pos:start]...)
 		out = append(out, e.New...)
-		pos = e.End
+		end := e.End
 		if k+1 < len(edits) && edits[k+1].Start < e.End {
-			pos = e.OldEnd
+			end = e.OldEnd
 		}
+		pos = within(end, start, len(content))
 	}
 	return append(out, content[pos:]...)
 }
@@ -129,10 +143,27 @@ type Overlap struct {
 // twice. Every position is one in content as given, so no pair is matched
 // against what another pair has already written.
 func Merge(content []byte, sets [][]Edit) ([]Edit, *Overlap) {
-	type owned struct {
-		Edit
-		pair int
+	all := inFileOrder(sets)
+	merged := make([]Edit, 0, len(all))
+	for k, e := range all {
+		if k > 0 && e.Start < all[k-1].OldEnd {
+			before := all[k-1].pair
+			return nil, &Overlap{First: min(before, e.pair), Second: max(before, e.pair), Line: lineAt(content, e.Start)}
+		}
+		merged = append(merged, e.Edit)
 	}
+	return merged, nil
+}
+
+// owned is an edit and the index of the pair it is of.
+type owned struct {
+	Edit
+	pair int
+}
+
+// inFileOrder is the edits of all the pairs by where they start. Those that
+// start at the same place stay in the order of their pairs.
+func inFileOrder(sets [][]Edit) []owned {
 	var all []owned
 	for p, edits := range sets {
 		for _, e := range edits {
@@ -140,18 +171,19 @@ func Merge(content []byte, sets [][]Edit) ([]Edit, *Overlap) {
 		}
 	}
 	slices.SortStableFunc(all, func(a, b owned) int { return cmp.Compare(a.Start, b.Start) })
-	merged := make([]Edit, 0, len(all))
-	for k, e := range all {
-		if k > 0 && e.Start < all[k-1].OldEnd {
-			a, b := all[k-1].pair, e.pair
-			if a > b {
-				a, b = b, a
-			}
-			return nil, &Overlap{First: a, Second: b, Line: 1 + bytes.Count(content[:e.Start], newline)}
-		}
-		merged = append(merged, e.Edit)
-	}
-	return merged, nil
+	return all
+}
+
+// within returns n, or the end of low to high that it is past. low is not
+// above high.
+func within(n, low, high int) int {
+	return min(max(n, low), high)
+}
+
+// lineAt returns the 1-based line that the byte at pos is on, or, for a pos
+// outside content, the line of the nearest end.
+func lineAt(content []byte, pos int) int {
+	return 1 + bytes.Count(content[:within(pos, 0, len(content))], newline)
 }
 
 // lineBreakLen returns the length of the line break b starts with, or 0.
@@ -167,9 +199,13 @@ func lineBreakLen(b []byte) int {
 
 // offsets returns the byte offset of each non-overlapping occurrence of old
 // in content, in order. It is the one scan behind Lines and Replace, so the
-// occurrences that are counted are the ones that are rewritten.
+// occurrences that are counted are the ones that are rewritten. An empty old
+// has none: there is nothing of it to rewrite.
 func offsets(content, old []byte) []int {
 	var found []int
+	if len(old) == 0 {
+		return found
+	}
 	for pos := 0; ; {
 		i := bytes.Index(content[pos:], old)
 		if i < 0 {
@@ -197,7 +233,9 @@ func offsets(content, old []byte) []int {
 func Mask(content, old []byte) []byte {
 	masked := bytes.Clone(content)
 	for _, pos := range offsets(content, old) {
-		blank(masked[pos : pos+len(old)])
+		for i := pos; i < pos+len(old); i++ {
+			masked[i] = maskByte(masked[i])
+		}
 	}
 	return masked
 }
@@ -208,17 +246,19 @@ func Mask(content, old []byte) []byte {
 // above would lead to a block that is then found before the start block.
 func MaskBefore(content []byte, n int) []byte {
 	masked := bytes.Clone(content)
-	blank(masked[:n])
+	for i := range within(n, 0, len(masked)) {
+		masked[i] = maskByte(masked[i])
+	}
 	return masked
 }
 
-// blank puts NUL in place of every byte of b but line breaks.
-func blank(b []byte) {
-	for i, c := range b {
-		if c != '\n' && c != '\r' {
-			b[i] = 0
-		}
+// maskByte is what Mask puts in the place of c: NUL, or c when it is a part of
+// a line break.
+func maskByte(c byte) byte {
+	if c == '\n' || c == '\r' {
+		return c
 	}
+	return 0
 }
 
 // Summary is the one-line report printed after a successful replacement.
@@ -258,20 +298,7 @@ func Summary(path string, lines []int, notes []string) string {
 //     there, and replacing it repeats the rest of new. This is what a second
 //     run of the same edit looks like.
 func Notes(content, old, new []byte) []string {
-	startsInside, endsInside, midLine := 0, 0, 0
-	multiLine := bytes.Contains(new, newline)
-	for _, i := range offsets(content, old) {
-		end := i + len(old)
-		if i > 0 && isIdent(content[i-1]) && isIdent(old[0]) {
-			startsInside++
-		}
-		if end < len(content) && isIdent(content[end]) && isIdent(old[len(old)-1]) {
-			endsInside++
-		}
-		if i > 0 && content[i-1] != '\n' && multiLine {
-			midLine++
-		}
-	}
+	startsInside, endsInside, midLine := countInside(content, old)
 	var notes []string
 	if startsInside > 0 {
 		notes = append(notes, matches(startsInside, "starts", "start")+" inside an identifier")
@@ -279,13 +306,37 @@ func Notes(content, old, new []byte) []string {
 	if endsInside > 0 {
 		notes = append(notes, matches(endsInside, "ends", "end")+" inside an identifier")
 	}
-	if midLine > 0 {
+	if midLine > 0 && bytes.Contains(new, newline) {
 		notes = append(notes, matches(midLine, "starts", "start")+" mid-line with a multi-line new block")
 	}
 	if bytes.Contains(new, old) && bytes.Contains(content, new) {
 		notes = append(notes, "the file already contained the new block")
 	}
 	return notes
+}
+
+// countInside counts the occurrences of old that start and that end inside an
+// identifier, and those that start in the middle of a line.
+func countInside(content, old []byte) (startsInside, endsInside, midLine int) {
+	for _, i := range offsets(content, old) {
+		before, after := content[:i], content[i+len(old):]
+		if splitsIdent(before, old) {
+			startsInside++
+		}
+		if splitsIdent(old, after) {
+			endsInside++
+		}
+		if !startsLine(before) {
+			midLine++
+		}
+	}
+	return startsInside, endsInside, midLine
+}
+
+// splitsIdent reports whether the place between before and after is inside an
+// identifier.
+func splitsIdent(before, after []byte) bool {
+	return len(before) > 0 && len(after) > 0 && isIdent(before[len(before)-1]) && isIdent(after[0])
 }
 
 func isIdent(c byte) bool {
@@ -321,11 +372,8 @@ func Mismatch(path string, lines []int, expected int, hinted bool) string {
 func PairMismatch(label string, lines []int, hinted bool) string {
 	found := len(lines)
 	tail := remedy(found, 1, hinted)
-	switch {
-	case found > 1:
+	if found > 1 {
 		tail = fmt.Sprintf("; widen the old block to match only 1, or replace all %d in a call of its own with -n %d", found, found)
-	case found == 0 && !hinted:
-		tail = "; no similar text found, read the file again"
 	}
 	return mismatch(label, "old block", lines, 1, tail)
 }
@@ -335,13 +383,9 @@ func PairMismatch(label string, lines []int, hinted bool) string {
 // replaced per call, so a start block found several times can only be
 // widened.
 func StartMismatch(path string, lines []int, hinted bool) string {
-	found := len(lines)
-	tail := remedy(found, 1, hinted)
-	switch {
-	case found > 1:
+	tail := remedy(len(lines), 1, hinted)
+	if len(lines) > 1 {
 		tail = "; widen the start block to match only 1"
-	case found == 0 && !hinted:
-		tail = "; no similar text found, read the file again"
 	}
 	return mismatch(path, "start block", lines, 1, tail)
 }
@@ -406,9 +450,7 @@ func FindStretch(content, start, end []byte) Stretch {
 
 // Lines returns the first and the last line the stretch touches, 1-based.
 func (st Stretch) Lines(content []byte) (first, last int) {
-	first = 1 + bytes.Count(content[:st.Begin], newline)
-	last = 1 + bytes.Count(content[:st.End-1], newline)
-	return first, last
+	return lineAt(content, st.Begin), lineAt(content, st.End-1)
 }
 
 // RangeSummary is the one-line report printed after --range replaced a
@@ -419,11 +461,7 @@ func RangeSummary(path string, first, last int, notes []string) string {
 	if last > first {
 		where = fmt.Sprintf("lines %d-%d", first, last)
 	}
-	n := last - first + 1
-	count := fmt.Sprintf("%d lines", n)
-	if n == 1 {
-		count = "1 line"
-	}
+	count := plural(last-first+1, "line")
 	return fmt.Sprintf("%s: replaced %s (%s)", path, where, strings.Join(append([]string{count}, notes...), "; "))
 }
 
@@ -475,54 +513,102 @@ func remedy(found, expected int, hinted bool) string {
 // offsets are the ones in content as it was given, so the places are the
 // same ones the count reported.
 func Surroundings(content, old []byte) string {
-	fileLines := bytes.Split(content, newline)
-	type place struct {
-		one, many string
-		lines     []int
-	}
-	var places []place
-	where := map[string]int{}
-	seen := map[int]bool{}
-	var found []int
-	for _, pos := range offsets(content, old) {
-		line := bytes.Count(content[:pos], newline) + 1
-		if seen[line] {
-			continue
-		}
-		seen[line] = true
-		found = append(found, line)
-		var one, many string
-		switch {
-		case pos > 0 && content[pos-1] != '\n':
-			q := quoteLine(withoutLineEnding(fileLines[line-1]))
-			one, many = "sits in "+q, "sit in "+q
-		case line == 1:
-			// Only one place can start the file, so this one has no plural.
-			one, many = "starts the file", "starts the file"
-		default:
-			q := quoteLine(withoutLineEnding(fileLines[line-2]))
-			one, many = "follows "+q, "follow "+q
-		}
-		i, ok := where[one]
-		if !ok {
-			i = len(places)
-			where[one] = i
-			places = append(places, place{one: one, many: many})
-		}
-		places[i].lines = append(places[i].lines, line)
-	}
-	if len(found) < 2 {
+	places := placesOf(content, old)
+	if len(places) < 2 {
 		return ""
 	}
-	parts := make([]string, len(places))
-	for i, p := range places {
-		phrase := p.one
-		if len(p.lines) > 1 {
-			phrase = p.many
+	var parts []string
+	for _, g := range groupPlaces(places) {
+		phrase := g.one
+		if len(g.lines) > 1 {
+			phrase = g.many
 		}
-		parts[i] = lineList(p.lines) + " " + phrase
+		parts = append(parts, lineList(g.lines)+" "+phrase)
 	}
-	return fmt.Sprintf("%s (near %s)", strings.Join(parts, ", "), lineList(found))
+	return fmt.Sprintf("%s (near %s)", strings.Join(parts, ", "), lineList(placeLines(places)))
+}
+
+// phrases say what a place is next to: one for a single place, many for
+// several of which the same is true.
+type phrases struct {
+	one, many string
+}
+
+// place is a line an old block starts on, and what the first one there is
+// next to.
+type place struct {
+	line int
+	phrases
+}
+
+// placeGroup is the lines of the places that read the same.
+type placeGroup struct {
+	lines []int
+	phrases
+}
+
+// placesOf is every line an occurrence of old starts on, in order.
+func placesOf(content, old []byte) []place {
+	var places []place
+	lines := Lines(content, old)
+	for i, pos := range offsets(content, old) {
+		if i > 0 && lines[i] == lines[i-1] {
+			continue
+		}
+		places = append(places, place{line: lines[i], phrases: surrounding(content, pos)})
+	}
+	return places
+}
+
+// surrounding words what a wider block would have to take in to reach the
+// place at pos.
+func surrounding(content []byte, pos int) phrases {
+	before := content[:within(pos, 0, len(content))]
+	switch {
+	case len(before) == 0:
+		// Only one place can start the file, so this one has no plural.
+		return phrases{"starts the file", "starts the file"}
+	case startsLine(before):
+		q := quoteLine(withoutLineEnding(lineHolding(content, len(before)-1)))
+		return phrases{"follows " + q, "follow " + q}
+	default:
+		q := quoteLine(withoutLineEnding(lineHolding(content, len(before))))
+		return phrases{"sits in " + q, "sit in " + q}
+	}
+}
+
+// lineHolding returns the line the byte at pos is on, without its "\n". That
+// one is on the line it ends.
+func lineHolding(content []byte, pos int) []byte {
+	pos = within(pos, 0, len(content))
+	start := bytes.LastIndexByte(content[:pos], '\n') + 1
+	line, _, _ := bytes.Cut(content[start:], newline)
+	return line
+}
+
+// groupPlaces puts the places that read the same together, in the order of the
+// first of each.
+func groupPlaces(places []place) []placeGroup {
+	var groups []placeGroup
+	where := map[phrases]int{}
+	for _, p := range places {
+		i, ok := where[p.phrases]
+		if !ok {
+			i = len(groups)
+			where[p.phrases] = i
+			groups = append(groups, placeGroup{phrases: p.phrases})
+		}
+		groups[i].lines = append(groups[i].lines, p.line)
+	}
+	return groups
+}
+
+func placeLines(places []place) []int {
+	var lines []int
+	for _, p := range places {
+		lines = append(lines, p.line)
+	}
+	return lines
 }
 
 // withoutLineEnding drops the "\r" that a CRLF file leaves at the end of a
@@ -554,69 +640,81 @@ func withoutLineEnding(line []byte) []byte {
 // caller reads in, and because a list of line numbers in front of the text
 // runs into it: "near lines 1, 3, file line 1 starts with" hides where the
 // list ends.
-func Hint(content, old []byte) string {
-	return HintAs(content, old, "old block")
+//
+// noun is what the hint calls the block where it names its lines: the old
+// block, or the start or the end block of --range.
+func Hint(content, old []byte, noun string) string {
+	if hint := whitespaceHint(content, old, noun); hint != "" {
+		return hint
+	}
+	return textHint(content, old, noun)
 }
 
-// HintAs is Hint for a block the caller calls something other than the old
-// block, as --range does its start and end blocks. noun is what the hint
-// calls the block where it names its lines.
-func HintAs(content, old []byte, noun string) string {
-	// CRLF line endings are folded away on the file side only, and stated
-	// first when present. A file with CRLF usually differs in something else
-	// as well, and the "\r" would otherwise hide a trailing-whitespace
-	// difference. The old block comes from a heredoc and has no "\r" to fold.
-	// The caller folds a file that is CRLF throughout before asking for a
-	// hint, so CRLF seen here normally means the file mixes line endings,
-	// which the caller matches as is. Where a match below fixes the lines the
-	// old block covers, the note names the ones that end with CRLF, since
-	// those are the lines the old block has to end with "\r" as well.
-	var notes []string
-	raw := content
-	mixed := false
-	if bytes.Contains(content, []byte("\r\n")) {
-		if crlf.Uniform(content) {
-			notes = append(notes, "the file uses CRLF line endings")
-		} else {
-			mixed = true
-		}
-		content = crlf.ToLF(content)
-	}
-	for _, n := range normalizations {
-		// An old block of spaces and tabs alone normalizes to nothing,
-		// which occurs everywhere and says nothing about what differs.
-		normOld := n.apply(old)
-		if len(normOld) == 0 {
-			continue
-		}
-		// A description compares old with the file line by line from the
-		// start of each line, so it only holds for a match that starts a
-		// line. One that starts mid-line is left to the hints below, which
-		// quote the line instead of describing it.
-		normContent := n.apply(content)
-		var lines []int
-		for _, pos := range offsets(normContent, normOld) {
-			if n.describe != nil && pos > 0 && normContent[pos-1] != '\n' {
-				continue
-			}
-			lines = append(lines, bytes.Count(normContent[:pos], newline)+1)
-		}
+// usesCRLF is what a hint says of a file that ends every line with CRLF.
+const usesCRLF = "the file uses CRLF line endings"
+
+// whitespaceHint is the hint for a block that is in the file but for one kind
+// of whitespace, or "" when there is no such place.
+//
+// CRLF line endings are folded away on the file side only, and stated first
+// when present. A file with CRLF usually differs in something else as well,
+// and the "\r" would otherwise hide a trailing-whitespace difference. The old
+// block comes from a heredoc and has no "\r" to fold.
+func whitespaceHint(raw, old []byte, noun string) string {
+	content := crlf.ToLF(raw)
+	for _, d := range differences {
+		lines := matchingLines(d, content, old)
 		if len(lines) == 0 {
 			continue
 		}
-		if mixed {
-			if note := describeCRLF(raw, old, lines[0], noun); note != "" {
-				notes = append(notes, note)
-			}
-		}
-		if n.describe != nil {
-			notes = append(notes, n.describe(content, old, lines[0], noun))
-		}
-		// The identity normalization has nothing of its own to say, and it
-		// only matches at all when the line endings were folded above, which
-		// leaves a note behind: old does not occur in content as it stands.
-		return fmt.Sprintf("%s (near %s)", strings.Join(notes, "; "), lineList(lines))
+		// noDifference has nothing of its own to say, and it only matches at
+		// all when line endings were folded above, which is then what the
+		// first note is about: old does not occur in raw as it stands.
+		notes := joinNotes(describeEndings(raw, old, lines[0], noun), describe(d, content, old, lines[0], noun))
+		return fmt.Sprintf("%s (near %s)", notes, lineList(lines))
 	}
+	return ""
+}
+
+// matchingLines are the lines on which old starts in content once d is erased
+// from both.
+//
+// A description compares old with the file line by line from the start of each
+// line, so it only holds for a match that starts a line. One that starts
+// mid-line is left to the hints that quote the line instead of describing it.
+func matchingLines(d difference, content, old []byte) []int {
+	// An old block of spaces and tabs alone normalizes to nothing, which
+	// occurs nowhere: it says nothing about what differs.
+	normContent, normOld := normalize(d, content), normalize(d, old)
+	var lines []int
+	for _, pos := range offsets(normContent, normOld) {
+		if d == noDifference || startsLine(normContent[:pos]) {
+			lines = append(lines, lineAt(normContent, pos))
+		}
+	}
+	return lines
+}
+
+// describeEndings says what the CRLF line endings of raw have to do with the
+// match of old that starts at the given 1-based line, or returns "" when they
+// have nothing to do with it.
+//
+// The caller folds a file that is CRLF throughout before asking for a hint
+// unless a block holds a CR, so CRLF seen here normally means the file mixes
+// line endings, which the caller matches as is. The lines that end with CRLF
+// are then named, since those are the ones the old block has to end with "\r"
+// as well.
+func describeEndings(raw, old []byte, line int, noun string) string {
+	if crlf.Uniform(raw) {
+		return usesCRLF
+	}
+	return describeCRLF(raw, old, line, noun)
+}
+
+// textHint is the hint for a block that says something else than the file
+// does, or "" when nothing in the file comes close.
+func textHint(raw, old []byte, noun string) string {
+	content := crlf.ToLF(raw)
 	line, note := runHint(content, old, noun)
 	if line == 0 {
 		line, note = closestLine(content, old)
@@ -624,32 +722,84 @@ func HintAs(content, old []byte, noun string) string {
 	if line == 0 {
 		return ""
 	}
-	if mixed {
-		notes = append(notes, "the file has mixed line endings")
+	return fmt.Sprintf("%s (near line %d)", joinNotes(endingsNote(raw), note), line)
+}
+
+// endingsNote says which line endings a file with CRLF has, for a hint that
+// does not know which lines the old block covers.
+func endingsNote(raw []byte) string {
+	switch {
+	case crlf.Uniform(raw):
+		return usesCRLF
+	case bytes.Contains(raw, []byte("\r\n")):
+		return "the file has mixed line endings"
+	default:
+		return ""
 	}
-	return fmt.Sprintf("%s (near line %d)", strings.Join(append(notes, note), "; "), line)
 }
 
-// A normalization erases one kind of whitespace difference. It must keep the
-// number of lines unchanged, so that a line number found in the normalized
-// content is valid in the original. describe explains, for the match that
-// starts at the given 1-based line of content, what the file has that old
-// does not, or the other way round. The first normalization is the identity,
-// which catches a file that differs in line endings alone.
-type normalization struct {
-	apply    func([]byte) []byte
-	describe func(content, old []byte, line int, noun string) string
+// joinNotes puts the two notes in a row, either of which may be "".
+func joinNotes(first, second string) string {
+	if first == "" || second == "" {
+		return first + second
+	}
+	return first + "; " + second
 }
 
-var normalizations = []normalization{
-	{func(b []byte) []byte { return b }, nil},
-	{trailingWhitespace, describeTrailingWhitespace},
-	{leadingWhitespace, describeLeadingWhitespace},
-	{innerWhitespace, describeInnerWhitespace},
+// A difference is one kind of whitespace that a block and the file may have
+// otherwise at some place in a line.
+type difference int
+
+const (
+	// noDifference is there for a file that differs in line endings alone.
+	noDifference difference = iota
+	trailingDifference
+	leadingDifference
+	innerDifference
+)
+
+// differences are the kinds in the order a hint tries them.
+var differences = [...]difference{noDifference, trailingDifference, leadingDifference, innerDifference}
+
+// normalize erases one kind of difference from b. It keeps the number of
+// lines, so that a line number found in the normalized content is valid in
+// the original.
+func normalize(d difference, b []byte) []byte {
+	switch d {
+	case trailingDifference:
+		return trailingWhitespace(b)
+	case leadingDifference:
+		return leadingWhitespace(b)
+	case innerDifference:
+		return innerWhitespace(b)
+	default:
+		return b
+	}
 }
 
+// describe explains, for the match that starts at the given 1-based line of
+// content, what the file has that old does not, or the other way round, or is
+// "" when d has nothing to say.
+func describe(d difference, content, old []byte, line int, noun string) string {
+	switch d {
+	case trailingDifference:
+		return describeTrailingWhitespace(content, old, line, noun)
+	case leadingDifference:
+		return describeLeadingWhitespace(content, old, line, noun)
+	case innerDifference:
+		return describeInnerWhitespace(content, old, line, noun)
+	default:
+		return ""
+	}
+}
+
+// trailingWhitespace drops the run of spaces and tabs at the end of each line.
 func trailingWhitespace(b []byte) []byte {
-	return mapLines(b, func(line []byte) []byte { return bytes.TrimRight(line, " \t") })
+	lines := bytes.Split(b, newline)
+	for i, line := range lines {
+		lines[i] = bytes.TrimRight(line, " \t")
+	}
+	return bytes.Join(lines, newline)
 }
 
 // describeTrailingWhitespace compares what old and the matched region of
@@ -683,8 +833,13 @@ func describeTrailing(ws []byte) string {
 	return describeRun(ws)
 }
 
+// leadingWhitespace drops the run of spaces and tabs each line starts with.
 func leadingWhitespace(b []byte) []byte {
-	return mapLines(b, func(line []byte) []byte { return bytes.TrimLeft(line, " \t") })
+	lines := bytes.Split(b, newline)
+	for i, line := range lines {
+		lines[i] = bytes.TrimLeft(line, " \t")
+	}
+	return bytes.Join(lines, newline)
 }
 
 // describeLeadingWhitespace compares the indentation of old and of the
@@ -731,21 +886,25 @@ func describeRun(ws []byte) string {
 // normalizations, so a difference it alone erases lies inside a line, or is
 // spread over more than one of the three places.
 func innerWhitespace(b []byte) []byte {
-	return mapLines(b, func(line []byte) []byte {
-		out := make([]byte, 0, len(line))
-		for i := 0; i < len(line); {
-			if !isBlank(line[i]) {
-				out = append(out, line[i])
-				i++
-				continue
-			}
+	lines := bytes.Split(b, newline)
+	for i, line := range lines {
+		lines[i] = collapse(line)
+	}
+	return bytes.Join(lines, newline)
+}
+
+// collapse returns line with every run of spaces and tabs as one space.
+func collapse(line []byte) []byte {
+	out := make([]byte, 0, len(line))
+	for i, c := range line {
+		switch {
+		case !isBlank(c):
+			out = append(out, c)
+		case i == 0 || !isBlank(line[i-1]):
 			out = append(out, ' ')
-			for i < len(line) && isBlank(line[i]) {
-				i++
-			}
 		}
-		return out
-	})
+	}
+	return out
 }
 
 // describeInnerWhitespace walks the first line of the matched region that
@@ -763,22 +922,20 @@ func describeInnerWhitespace(content, old []byte, line int, noun string) string 
 }
 
 // differingRuns returns the first pair of whitespace runs, at the same place
-// in a and b, that are not the same bytes. a and b must be equal once their
-// runs are collapsed, and must not be identical.
+// in a and b, that are not the same bytes. a and b are to be equal once their
+// runs are collapsed. When all their runs are the same, both are empty.
 func differingRuns(a, b []byte) (runA, runB []byte) {
 	i, j := 0, 0
-	for {
-		if isBlank(a[i]) {
-			ra, rb := indent(a[i:]), indent(b[j:])
-			if !bytes.Equal(ra, rb) {
-				return ra, rb
-			}
-			i, j = i+len(ra), j+len(rb)
-			continue
+	for i < len(a) && j < len(b) {
+		runA, runB = indent(a[i:]), indent(b[j:])
+		if !bytes.Equal(runA, runB) {
+			return runA, runB
 		}
-		i++
-		j++
+		// Past the run, or past the one byte that is none.
+		i += max(len(runA), 1)
+		j += max(len(runB), 1)
 	}
+	return indent(a[i:]), indent(b[j:])
 }
 
 func isBlank(c byte) bool {
@@ -788,11 +945,19 @@ func isBlank(c byte) bool {
 // region returns the lines of old and the same number of lines of content
 // starting at the given 1-based line, which is where a normalized match
 // begins. Both blocks are split the same way, and since normalizations keep
-// line counts, the file lines are the ones the match covers.
+// line counts, the file lines are the ones the match covers. A line that is
+// not in content is empty.
 func region(content, old []byte, line int) (oldLines, fileLines [][]byte) {
 	oldLines = bytes.Split(old, newline)
-	fileLines = bytes.Split(content, newline)[line-1:]
-	return oldLines, fileLines[:len(oldLines)]
+	fileLines = make([][]byte, len(oldLines))
+	copy(fileLines, linesFrom(bytes.Split(content, newline), line))
+	return oldLines, fileLines
+}
+
+// linesFrom returns lines from the given 1-based one on: all of them for a
+// number below 1, and none for one past the last.
+func linesFrom(lines [][]byte, line int) [][]byte {
+	return lines[within(line, 1, len(lines)+1)-1:]
 }
 
 // describeCRLF names the lines of raw, among those the old block covers when
@@ -801,13 +966,7 @@ func region(content, old []byte, line int) (oldLines, fileLines [][]byte) {
 // block covers is left out: the old block ends before that line's break, so
 // the break is not part of what has to match.
 func describeCRLF(raw, old []byte, line int, noun string) string {
-	fileLines := bytes.SplitAfter(raw, newline)[line-1:]
-	var lines []int
-	for i := range bytes.Count(old, newline) {
-		if bytes.HasSuffix(fileLines[i], []byte("\r\n")) {
-			lines = append(lines, i+1)
-		}
-	}
+	lines := crlfLines(linesFrom(bytes.SplitAfter(raw, newline), line), bytes.Count(old, newline))
 	if len(lines) == 0 {
 		return ""
 	}
@@ -820,6 +979,18 @@ func describeCRLF(raw, old []byte, line int, noun string) string {
 		verb = "end"
 	}
 	return fmt.Sprintf("file %s %s with CRLF, %s %s with LF", lineRuns(fileNums), verb, noun, lineRuns(lines))
+}
+
+// crlfLines are the 1-based numbers of those of the first n lines, or of all
+// when there are fewer, that end with CRLF.
+func crlfLines(lines [][]byte, n int) []int {
+	var out []int
+	for i, line := range lines {
+		if i < n && bytes.HasSuffix(line, []byte("\r\n")) {
+			out = append(out, i+1)
+		}
+	}
+	return out
 }
 
 // lineRuns renders ascending line numbers the way lineList does, with each
@@ -845,74 +1016,92 @@ func lineRuns(lines []int) string {
 	return noun + " " + strings.Join(parts, ", ")
 }
 
-// mapLines applies f to each line of b, leaving the line breaks as they are.
-func mapLines(b []byte, f func([]byte) []byte) []byte {
-	lines := bytes.Split(b, newline)
-	for i, line := range lines {
-		lines[i] = f(line)
-	}
-	return bytes.Join(lines, newline)
+// run is lines of the old block that are in the file, whole and in a row: how
+// many, and the 0-based line each side has the first of them on.
+type run struct {
+	size, file, old int
 }
 
-// runHint finds the longest run of consecutive lines of old that appears,
-// whole and in order, in content, at any offset into old. It returns the
-// 1-based file line where the run starts and a note naming the lines of old
-// it covers and the line next to it that must differ, quoted from the file
-// where there is one such line, or 0 when there is no run to report. Lines
-// are compared whole: a line of old ending a longer
-// file line is not a match. A single matching line says nothing, since a
-// brace or a blank line matches anywhere, so at least two lines must match.
-// The run never covers all of old: if it did, old as a whole would occur in
-// content. On a tie the earliest place in the file wins, and within it the
-// earliest place in old.
+// runHint reports the longest run of lines of old that appears in content. It
+// returns the 1-based file line where the run starts and a note naming the
+// lines of old it covers and the line next to it that must differ, quoted from
+// the file where there is one such line, or 0 when there is no run to report.
+// A single matching line says nothing, since a brace or a blank line matches
+// anywhere, so at least two lines must match. A run that covers all of old
+// leaves nothing that differs, and is not reported either.
 func runHint(content, old []byte, noun string) (int, string) {
-	oldLines := bytes.Split(old, newline)
-	if len(oldLines) < 2 {
+	oldLines, fileLines := bytes.Split(old, newline), bytes.Split(content, newline)
+	r := longestRun(fileLines, oldLines)
+	if r.size < 2 || r.size == len(oldLines) {
 		return 0, ""
 	}
-	fileLines := bytes.Split(content, newline)
-	best, bestFile, bestOld := 0, 0, 0
+	differs := linesBeside(r, len(oldLines))
+	return r.file + 1, fmt.Sprintf("lines %d-%d of the %s match file lines %d-%d; %s%s",
+		r.old+1, r.old+r.size, noun, r.file+1, r.file+r.size, differLines(differs), facingLine(fileLines, r, differs))
+}
+
+// longestRun finds the longest run of consecutive lines of old that appears in
+// the file, at any offset into old. Lines are compared whole: a line of old
+// ending a longer file line is not a match. On a tie the earliest place in the
+// file wins, and within it the earliest place in old.
+func longestRun(fileLines, oldLines [][]byte) run {
+	var best run
 	for j := range fileLines {
 		for i := range oldLines {
 			if j > 0 && i > 0 && bytes.Equal(fileLines[j-1], oldLines[i-1]) {
 				continue // inside a run already counted from where it starts
 			}
-			m := 0
-			for i+m < len(oldLines) && j+m < len(fileLines) && bytes.Equal(fileLines[j+m], oldLines[i+m]) {
-				m++
-			}
-			if m > best {
-				best, bestFile, bestOld = m, j, i
+			if n := sameLines(fileLines[j:], oldLines[i:]); n > best.size {
+				best = run{size: n, file: j, old: i}
 			}
 		}
 	}
-	if best < 2 {
-		return 0, ""
+	return best
+}
+
+// sameLines returns the number of lines a and b begin with in common.
+func sameLines(a, b [][]byte) int {
+	n := 0
+	for n < len(a) && n < len(b) && bytes.Equal(a[n], b[n]) {
+		n++
 	}
-	var differs []int
-	if bestOld > 0 {
-		differs = append(differs, bestOld)
+	return n
+}
+
+// linesBeside are the 1-based lines next to the run in an old block of size
+// lines, which are the ones known to differ: the line before it, the line
+// after it, or both.
+func linesBeside(r run, size int) []int {
+	var lines []int
+	if r.old > 0 {
+		lines = append(lines, r.old)
 	}
-	if bestOld+best < len(oldLines) {
-		differs = append(differs, bestOld+best+1)
+	if r.old+r.size < size {
+		lines = append(lines, r.old+r.size+1)
 	}
-	note := differLines(differs)
-	// Where one line of old is the only one known to differ, the file line
-	// facing it is the one to compare it against, and quoting it saves the
-	// reader the trip back to the file. Where two differ, one before the run
-	// and one after, neither is the line to fix and quoting one of them
-	// would point at the wrong end as often as the right one.
-	if len(differs) == 1 {
-		facing := bestFile - 1
-		if differs[0] > bestOld {
-			facing = bestFile + best
-		}
-		if text, ok := fileLine(fileLines, facing); ok {
-			note += fmt.Sprintf(": file line %d is %s", facing+1, quoteLine(text))
-		}
+	return lines
+}
+
+// facingLine quotes the file line that faces the one line of old known to
+// differ, or is "" when the file has none there.
+//
+// That line is the one to compare it against, and quoting it saves the reader
+// the trip back to the file. Where two differ, one before the run and one
+// after, neither is the line to fix and quoting one of them would point at the
+// wrong end as often as the right one.
+func facingLine(fileLines [][]byte, r run, differs []int) string {
+	if len(differs) != 1 {
+		return ""
 	}
-	return bestFile + 1, fmt.Sprintf("lines %d-%d of the %s match file lines %d-%d; %s",
-		bestOld+1, bestOld+best, noun, bestFile+1, bestFile+best, note)
+	facing := r.file - 1
+	if differs[0] > r.old {
+		facing = r.file + r.size
+	}
+	text, ok := fileLine(fileLines, facing)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf(": file line %d is %s", facing+1, quoteLine(text))
 }
 
 // fileLine returns the line of the file at the 0-based index, and whether
@@ -933,11 +1122,11 @@ func fileLine(lines [][]byte, i int) ([]byte, bool) {
 // lines or more, so a block of one line that differs in what it says has
 // nothing to report without this.
 //
-// A line has to carry minOverlap bytes of the block, and half of it, before
-// it is named. What is being scored is a lead for a reader who will look at
-// the line, and a line that shares less than half of a block is one the
-// reader would not recognize. On a tie the earliest line in the file wins,
-// as it does in runHint.
+// A line has to carry minOverlap bytes of the block, and half of it, rounded
+// down, before it is named. What is being scored is a lead for a reader who
+// will look at the line, and a line that shares less of a block is one the
+// reader would not recognize. On a tie the earliest line in the file wins, as
+// it does in longestRun.
 //
 // A block of several lines is left to runHint. Scoring one against a single
 // line of the file would be comparing things of different shapes, and the
@@ -947,17 +1136,23 @@ func closestLine(content, old []byte) (int, string) {
 	if bytes.Contains(old, newline) || len(old) < minOverlap {
 		return 0, ""
 	}
-	best, bestLine := 0, 0
-	var bestText []byte
-	for i, line := range bytes.Split(content, newline) {
-		if score := overlap(line, old); score > best {
-			best, bestLine, bestText = score, i+1, line
-		}
-	}
-	if best < max(minOverlap, len(old)/2) {
+	line, text, score := mostCarrying(bytes.Split(content, newline), old)
+	if score < max(minOverlap, len(old)/2) {
 		return 0, ""
 	}
-	return bestLine, fmt.Sprintf("the closest line is file line %d: %s", bestLine, quoteLine(bestText))
+	return line, fmt.Sprintf("the closest line is file line %d: %s", line, quoteLine(text))
+}
+
+// mostCarrying returns the first of the lines that carry the most of old, with
+// its 1-based number and how much of old it carries, or 0 when none carries
+// any.
+func mostCarrying(lines [][]byte, old []byte) (number int, text []byte, score int) {
+	for i, line := range lines {
+		if s := overlap(line, old); s > score {
+			number, text, score = i+1, line, s
+		}
+	}
+	return number, text, score
 }
 
 // overlap scores how much of old a line carries: the longest run of bytes
@@ -1024,10 +1219,16 @@ func commonSuffix(a, b []byte) int {
 // differLines words the lines of old, next to the matched run, that are
 // known not to match: one before it, one after it, or both.
 func differLines(lines []int) string {
-	if len(lines) == 1 {
+	switch len(lines) {
+	case 0:
+		return "no line differs"
+	case 1:
 		return fmt.Sprintf("line %d differs", lines[0])
+	case 2:
+		return fmt.Sprintf("lines %d and %d differ", lines[0], lines[1])
+	default:
+		return lineList(lines) + " differ"
 	}
-	return fmt.Sprintf("lines %d and %d differ", lines[0], lines[1])
 }
 
 // quoteLine renders a line of the file so that a hint can carry what the
