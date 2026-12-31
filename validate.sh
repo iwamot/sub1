@@ -9,6 +9,7 @@ mise install
 # Go
 go mod tidy
 mise run licenses go
+mise run tables go
 govulncheck ./...
 go fix ./...
 gofmt -w .
